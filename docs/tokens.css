@@ -1,22 +1,44 @@
+/* Kanso v1.0 tokens. Body: Washi (light) / Sumi (dark). Paint: Structural, Wada No. 126 / No. 139.
+ * Only these values; compose with them, never add to them. */
 :root {
-  color-scheme: dark;
-  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
-  --text-xs: 0.8125rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.25rem; --text-xl: 1.5625rem; --text-2xl: 1.953rem; --text-3xl: 2.441rem;
-  --text-display-s: clamp(2.25rem, 4vw + 0.5rem, 3.75rem); --text-display: clamp(2.75rem, 5vw + 1rem, 5.25rem);
-  --text-section: clamp(2rem, 2.5vw + 1rem, 3.5rem); --text-title: clamp(1.25rem, 0.75vw + 0.875rem, 1.625rem); --text-lead: clamp(1.125rem, 0.35vw + 1rem, 1.375rem);
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
-  --color-error: oklch(72% 0.15 27); --color-success: oklch(76% 0.13 150);
-  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
-  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
-  --color-paper: oklch(12.5% 0.027 290); --color-paper-2: oklch(16% 0.03 290); --color-paper-3: oklch(20% 0.032 290);
-  --color-ink: oklch(96% 0.01 300); --color-ink-2: oklch(85% 0.017 298); --color-muted: oklch(69% 0.026 295);
-  --color-rule: oklch(27% 0.034 290); --color-rule-2: oklch(36% 0.04 292); --rule-blueprint: oklch(96% 0.01 300 / 0.05);
-  --color-accent: oklch(80% 0.15 62); --color-accent-2: oklch(72% 0.15 12); --color-accent-ink: oklch(14% 0.028 290);
-  --color-live: oklch(80% 0.13 155); --color-focus: oklch(80% 0.15 62);
-  --font-display: "Instrument Serif", ui-serif, Georgia, serif; --font-body: "Geist", ui-sans-serif, system-ui, sans-serif;
-  --font-outlier: "Geist Mono", ui-monospace, monospace;
-  --radius-card: 10px; --radius-pill: 999px; --rule-hair: 1px;
-  --shadow-card: 0 28px 64px -30px oklch(4% 0.02 290 / 0.8);
-  --tracking-display: -0.015em; --display-weight: 400;
+  color-scheme: light dark;
+
+  /* body, light (washi) */
+  --canvas: #FDFBF2; --surface: #FFFFFF; --surface-sunken: #FAF6E4; --surface-highlight: #F5ECC2;
+  --text: #111314; --text-secondary: #34454C; --text-tertiary: #606D71; --text-disabled: #A1A39A;
+  --line-hair: #E1DFD7; --line-strong: #848E8E; --line-character: #111314; --steel: #B6BFC1;
+  /* paint: structural */
+  --paint: #1C4286; --on-paint: #FFFFFF; --paint-text: #1C4286; --paint-soft: #F0F0EC;
+  /* semantic */
+  --positive: #437742; --negative: #AB2439; --caution: #E2B540; --caution-text: #71502F; --info: #005B8D;
+  --mesh-ink: rgba(17, 19, 20, 0.06);
+
+  --font-display: "Instrument Serif", "Libre Caslon Display", Georgia, serif;
+  --font-sans: "Jost", "Futura PT", "Avenir Next", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", ui-monospace, monospace;
+
+  --space-1: 2px; --space-2: 4px; --space-3: 8px; --space-4: 12px; --space-5: 16px; --space-6: 24px;
+  --space-7: 32px; --space-8: 48px; --space-9: 64px; --space-10: 96px; --space-11: 128px;
+  --bonnet: 128px; --margin: 64px; --max-width: 1200px;
+
+  --radius-xs: 2px; --radius-s: 6px; --radius-m: 12px; --radius-l: 20px; --radius-pill: 999px;
+  --elevation-1: 0 0 0 1px var(--line-hair);
+  --elevation-2: 0 1px 0 rgba(17, 19, 20, 0.04), 0 8px 24px -12px rgba(17, 19, 20, 0.18);
+
+  --instant: 80ms; --quick: 140ms; --base: 220ms; --considered: 360ms; --grand: 560ms; --sweep: 1200ms;
+  --launch: cubic-bezier(0.2, 0.8, 0.2, 1); --glide: cubic-bezier(0.4, 0, 0.2, 1); --brake: cubic-bezier(0.4, 0, 1, 1);
 }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #111314; --surface: #171C1E; --surface-sunken: #171C1E; --surface-raised: #1D2428; --surface-highlight: #242E33;
+    --text: #FCFAF0; --text-secondary: #B6BFC1; --text-tertiary: #A1A39A; --text-disabled: #5D6264;
+    --line-hair: #2A2D2E; --line-strong: #64696A; --line-character: #FCFAF0;
+    --paint-text: #97ACC8; --paint-soft: #051230;
+    --positive: #96D1AA; --negative: #F48067; --caution-text: #E2B540; --info: #A7D7E4;
+    --mesh-ink: rgba(182, 191, 193, 0.14);
+    --elevation-1: inset 0 1px 0 rgba(252, 250, 240, 0.06);
+    --elevation-2: inset 0 1px 0 rgba(252, 250, 240, 0.06);
+  }
+}
+@media (max-width: 64rem) { :root { --margin: 40px; } }
+@media (max-width: 40rem) { :root { --margin: 20px; --bonnet: 48px; } }

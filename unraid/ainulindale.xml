@@ -8,7 +8,7 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/Quinta0/Ainulindale/issues</Support>
   <Project>https://quinta0.github.io/Ainulindale/</Project>
-  <Overview>Weekly music discovery for Navidrome in one container: a ProtonVPN WireGuard tunnel (gluetun), slskd for Soulseek, and Explo driven by a nightly tick that imports ListenBrainz Weekly Exploration plus its own daily/weekly/monthly discovery mixes built from ListenBrainz data, then prunes old playlists. Starred tracks are kept.</Overview>
+  <Overview>Weekly music discovery for Navidrome in one container: a ProtonVPN WireGuard tunnel (gluetun), slskd for Soulseek, and Explo driven by a nightly tick that imports ListenBrainz Weekly Exploration plus its own daily/weekly/monthly discovery mixes built from ListenBrainz data, a weekly new-releases mix and a monthly deep-cuts mix from the artists you already play, then prunes old playlists. Starred tracks are kept.</Overview>
   <Category>MediaApp:Music Downloaders:</Category>
   <WebUI>http://[IP]:[PORT:7288]/</WebUI>
   <Icon>https://raw.githubusercontent.com/Quinta0/Ainulindale/main/docs/icon.png</Icon>

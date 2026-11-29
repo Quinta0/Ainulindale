@@ -77,7 +77,8 @@ def status() -> dict:
 def playlists() -> dict:
     nd = d.navidrome()
     fams = [rx for _, rx, _, _ in d.families()]
-    return {"navidrome": d.NAVIDROME_URL, "playlists": [
+    return {"navidrome": d.NAVIDROME_URL, "lb": bool(d.LB_USER),
+            "mixes": {m.name: m.tracks for m in d.configured_mixes()}, "playlists": [
         {"id": p["id"], "name": p["name"], "songs": p.get("songCount", 0), "duration": p.get("duration", 0),
          "created": p.get("created", ""), "cover": p.get("coverArt", "")}
         for p in (nd.playlists() if nd else []) if any(rx.match(p["name"]) for rx in fams)]}
@@ -211,6 +212,13 @@ class Handler(BaseHTTPRequestHandler):
                 r = subprocess.run(["sh", "/run/ainulindale-py", "prune", "--dry-run"],
                                    capture_output=True, text=True, timeout=120)
                 return self.send(200, {"output": (r.stdout + r.stderr).strip() or "nothing to prune"})
+            if self.path == "/api/mix-preview":
+                mix = str(self.body().get("mix", ""))
+                if mix not in d.PRESETS:
+                    return self.send(400, {"error": f"unknown mix '{mix[:40]}'"})
+                r = subprocess.run(["sh", "/run/ainulindale-py", "preview", mix],
+                                   capture_output=True, text=True, timeout=180)
+                return self.send(200, {"output": (r.stdout + r.stderr).strip() or "nothing to pick right now"})
             if self.path == "/api/search":
                 text = str(self.body().get("q", "")).strip()[:200]
                 if len(text) < 3:

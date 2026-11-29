@@ -129,7 +129,17 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
 
 /* playlists: groups of frameless cards; the open one is held by the L-bracket */
 .shelf { display: grid; gap: var(--space-8); }
-.group h2 { font-size: 24px; line-height: 32px; margin-bottom: var(--space-5); }
+.group__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3) var(--space-5); margin-bottom: var(--space-5); }
+.group h2 { font-size: 24px; line-height: 32px; }
+.group .well { margin: 0 0 var(--space-5); }
+.group.is-off h2 { color: var(--text-tertiary); }
+/* skeleton: a mix with no playlist yet; static, nothing shimmers */
+.pl--ghost { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: var(--space-5); align-items: center; padding: var(--space-4); background: transparent; box-shadow: inset 0 0 0 1px var(--line-hair); }
+.pl--ghost .when { color: var(--text-secondary); }
+.pl--ghost .bar { height: 8px; width: 60%; margin-top: var(--space-3); border-radius: var(--radius-xs); background: var(--surface-sunken); }
+.pl--ghost .bar + .bar { width: 35%; }
+.is-off .pl--ghost { opacity: 0.6; }
+.is-off .pl--ghost .when { color: var(--text-tertiary); }
 .group h2 small { margin-left: var(--space-4); font: 400 14px/20px var(--font-sans); color: var(--text-tertiary); }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: var(--space-5); }
 .pl { position: relative; padding: 0; transition: box-shadow var(--quick) var(--glide); }
@@ -152,8 +162,6 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
 .tracks .sub { display: block; color: var(--text-tertiary); overflow-wrap: anywhere; }
 .tracks .dur { color: var(--text-tertiary); font: 400 12px/20px var(--font-mono); }
 .tracks .star { color: var(--paint-text); }
-.empty-state { font: 400 40px/44px var(--font-display); letter-spacing: -0.01em; max-width: 20ch; }
-.empty-state + p { margin-top: var(--space-4); color: var(--text-secondary); }
 
 @media (max-width: 64rem) { .grid { grid-template-columns: minmax(0, 1fr); } h1 { font-size: 40px; line-height: 44px; } .status { margin-left: 0; width: 100%; } }
 ::view-transition-old(root) { animation: var(--quick) var(--brake) both vt-out; }
@@ -394,19 +402,43 @@ const mmss = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0
 async function shelf() {
   const view = $('shelf');
   try {
-    const { navidrome, playlists } = await api('/api/playlists');
-    const groups = SOURCES.map(([key, label, rx]) => ({ label, items: playlists.flatMap((p) => {
+    const { navidrome, playlists, mixes, lb } = await api('/api/playlists');
+    const groups = SOURCES.map(([key, label, rx]) => ({ key, label, mix: !['lb', 'lastfm'].includes(key), items: playlists.flatMap((p) => {
       const m = p.name.match(rx); return m ? [{ ...p, key, when: when(key, m[1], m[2]), order: +m[1] * 1000 + +m[2] }] : [];
-    }).sort((a, b) => b.order - a.order) })).filter((g) => g.items.length);
-    if (!groups.length) return view.replaceChildren(el('div', {}, el('p', { className: 'empty-state', textContent: 'Nothing discovered yet.' }), el('p', { textContent: 'Playlists appear here after the first tick imports one.' })));
+    }).sort((a, b) => b.order - a.order) })).filter((g) => g.items.length || g.mix || (g.key === 'lb' && lb));
     view.replaceChildren(...groups.map((g, gi) => {
-      const sec = el('section', { className: 'group enter' },
-        el('h2', {}, g.label, el('small', { textContent: `${g.items.length} playlist${g.items.length > 1 ? 's' : ''}` })),
-        el('div', { className: 'cards' }, ...g.items.map((p) => card(p, navidrome))));
+      const on = g.key === 'lb' ? lb : g.key in mixes;
+      const n = g.items.length;
+      const info = [n ? `${n} playlist${n > 1 ? 's' : ''}` : '', g.mix ? (on ? `on, ${mixes[g.key]} tracks` : 'off') : ''].filter(Boolean).join(' · ');
+      const out = el('pre', { className: 'well mono', hidden: true });
+      const head = el('div', { className: 'group__head' }, el('h2', {}, g.label, el('small', { textContent: info })));
+      if (g.mix) head.append(previewBtn(g.key, out));
+      const sec = el('section', { className: `group enter${on || n ? '' : ' is-off'}` }, head, out,
+        el('div', { className: 'cards' }, ...(n ? g.items.map((p) => card(p, navidrome)) : [ghost(g.key, on)])));
       sec.style.setProperty('--i', gi);
       return sec;
     }));
   } catch (e) { view.replaceChildren(el('p', { className: 'warn', textContent: `Navidrome didn't answer: ${e.message}` })); }
+}
+
+function previewBtn(key, out) {
+  const b = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Preview picks', title: 'What this mix would pick right now. Nothing is downloaded.' });
+  b.addEventListener('click', async () => {
+    if (!out.hidden && out.dataset.done) { out.hidden = true; out.dataset.done = ''; return; }
+    b.setAttribute('aria-busy', 'true'); out.hidden = false; out.textContent = 'Picking…';
+    try { out.textContent = (await api('/api/mix-preview', { method: 'POST', body: JSON.stringify({ mix: key }) })).output; out.dataset.done = '1'; }
+    catch (e) { out.textContent = e.message; }
+    finally { b.removeAttribute('aria-busy'); }
+  });
+  return b;
+}
+
+function ghost(key, on) {
+  return el('article', { className: 'card pl pl--ghost' }, el('div', { className: 'cover' }), el('div', {},
+    el('div', { className: 'when', textContent: on ? 'In the making…' : 'Not switched on' }),
+    on ? el('div', { className: 'meta', textContent: 'Arrives with the next tick.' })
+      : el('div', { className: 'meta' }, el('span', {}, 'Add ', el('code', { className: 'mono', textContent: key }), ' to ', el('code', { className: 'mono', textContent: 'DISCOVERY_MIXES' }), '.')),
+    el('div', { className: 'bar' }), el('div', { className: 'bar' })));
 }
 
 function card(p, navidrome) {

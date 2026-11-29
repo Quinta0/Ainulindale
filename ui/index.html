@@ -314,12 +314,14 @@ const SOURCES = [ // order on the shelf
   ['daily', 'daily mix', /^Discovery-Daily-(\d{4})-Day(\d+)$/],
   ['weekly', 'weekly mix', /^Discovery-Weekly-(\d{4})-Week(\d+)$/],
   ['monthly', 'monthly mix', /^Discovery-Monthly-(\d{4})-Month(\d+)$/],
+  ['fresh', 'new releases', /^Discovery-Fresh-(\d{4})-Week(\d+)$/],
+  ['deepcuts', 'deep cuts', /^Discovery-Deepcuts-(\d{4})-Month(\d+)$/],
   ['lb', 'weekly exploration', /^Weekly-Exploration-(\d{4})-Week(\d+)$/],
   ['lastfm', 'last.fm, retired', /^Lastfm-Recommended-(\d{4})-Week(\d+)$/],
 ];
 const when = (key, y, n) => {
   if (key === 'daily') { const d = new Date(Date.UTC(+y, 0, +n)); return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' }); }
-  if (key === 'monthly') return new Date(Date.UTC(+y, +n - 1, 1)).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  if (key === 'monthly' || key === 'deepcuts') return new Date(Date.UTC(+y, +n - 1, 1)).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
   return `week ${n}, ${y}`;
 };
 const hms = (sec) => { const m = Math.round(sec / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };

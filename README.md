@@ -72,14 +72,21 @@ Things worth knowing:
   | `weekly` | week | 30 | last month | 1–2 steps | top 10 | 1 |
   | `monthly` | month | 40 | last 6 months | 2–3 steps | deep cuts (top 3 skipped) | 2 |
 
-  Turn on any combination (`daily,weekly,monthly`); `weekly:40` changes a mix's track count. Seeds and picks are drawn at random, weighted by how much you play them and how similar they are, so two runs never look alike. A recommended artist rests for `DISCOVERY_ARTIST_COOLDOWN_DAYS` (90) and a track is never recommended twice. `DISCOVERY_AVOID_TAGS` / `DISCOVERY_PREFER_TAGS` filter and steer by MusicBrainz genres. `LISTENBRAINZ_USER_TOKEN` is required.
+  Two more mixes stay with artists you already play:
+
+  | `DISCOVERY_MIXES` | Every | Tracks | What |
+  |---|---|---|---|
+  | `fresh` | week | 40 | Releases from the last two weeks by your artists (ListenBrainz fresh releases), whole, the artists you play most first. Compilations, releases you already have and ones it already gave you are skipped; a quiet week just gives no playlist. |
+  | `deepcuts` | month | 25 | One popular track per artist you love that you have never played (your top 1000 ListenBrainz recordings) and do not own (searched in Navidrome). |
+
+  Turn on any combination (`daily,weekly,monthly,fresh,deepcuts`); `weekly:40` changes a mix's track count. Seeds and picks are drawn at random, weighted by how much you play them and how similar they are, so two runs never look alike. A recommended artist rests for `DISCOVERY_ARTIST_COOLDOWN_DAYS` (90), gets one second chance after that, and is dropped for good if you skip them twice; a track is never recommended twice. When the nearby artists run out, a mix walks up to two hops further instead of coming out short. `DISCOVERY_AVOID_TAGS` / `DISCOVERY_PREFER_TAGS` filter and steer by MusicBrainz genres (`metal` also matches `black metal`). `LISTENBRAINZ_USER_TOKEN` is required.
 - **Lookups are cached** in `config/explo/ainulindale.db` (SQLite): similar artists and popular tracks for 30 days, albums for a year, your stats for a day. Calls are spaced a second apart as ListenBrainz and MusicBrainz ask, so the first run of a mix takes a few minutes and later runs are nearly free. If ListenBrainz is down, the cached copy is used.
 - **slskd preflight.** Before Explo starts, the orchestrator checks that slskd is really logged in to Soulseek and nudges it if not. If it stays down, the run is postponed to the next tick. Without this, one bad night means fifty YouTube rips instead of fifty FLACs.
 - **No jams.** Weekly Jams and Daily Jams are gone. `PRUNE_LEGACY_JAMS=true` cleans up what the old setup left behind.
 
 ### Retention
 
-With `KEEP_WEEKS=2` you always have the newest two playlists per source: two weeks of Weekly Exploration and of the weekly mix, two days of the daily mix, two months of the monthly one. On each tick, anything older goes: the Navidrome playlist and the matching folder under `music/explo/`.
+With `KEEP_WEEKS=2` you always have the newest two playlists per source: two weeks of Weekly Exploration and of the weekly mix, two days of the daily mix, two months of the monthly one (and of `deepcuts`), two weeks of `fresh`. Star what you want to keep from them. On each tick, anything older goes: the Navidrome playlist and the matching folder under `music/explo/`.
 
 Before a folder is deleted, every file in it is checked against your **starred tracks and every playlist that is staying**. Matches are moved to `music/explo/Keepers/` instead of deleted, so starring a track is how you say "keep this one". Only folders the pipeline created (`Weekly-Exploration-*`, `Custom-Daily-*`, `Custom-Weekly-*`, `Custom-Monthly-*`) are ever touched.
 

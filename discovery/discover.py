@@ -18,7 +18,7 @@ binary instead of Explo's built-in cron. One idempotent "tick" does this:
 Because every step checks state first, the tick can run as often as you like
 and after any restart without ever producing duplicates.
 
-Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly]
+Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly|fresh|deepcuts]
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -36,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -316,6 +318,9 @@ PRESETS = {
     "daily": Mix("daily", "day", 15, "week", 8, (1, 1), (0, 3), 0),
     "weekly": Mix("weekly", "week", 30, "month", 12, (1, 2), (0, 10), 1),
     "monthly": Mix("monthly", "month", 40, "half_yearly", 15, (2, 3), (3, 25), 2),
+    # not discovery walks, built by build_fresh / build_deepcuts below
+    "fresh": Mix("fresh", "week", 40, "all_time", 0, (0, 0), (0, 0), 0),           # new releases, whole
+    "deepcuts": Mix("deepcuts", "month", 25, "all_time", 35, (0, 0), (0, 30), 0),  # unheard, by artists you play
 }
 
 
@@ -326,7 +331,7 @@ def configured_mixes() -> list[Mix]:
         if name in ("", "off", "none"):
             continue
         if name not in PRESETS:
-            log(f"DISCOVERY_MIXES: unknown mix '{name}' (daily, weekly, monthly)")
+            log(f"DISCOVERY_MIXES: unknown mix '{name}' ({', '.join(PRESETS)})")
             continue
         p = PRESETS[name]
         out.append(Mix(p.name, p.period, int(n) if n.isdigit() else p.tracks, p.seed_range, p.seeds,
@@ -334,8 +339,24 @@ def configured_mixes() -> list[Mix]:
     return out
 
 
+def title_key(title: str) -> str:
+    """'Closer (Remastered 2011)' and 'closer' are the same song."""
+    return re.sub(r"[^\w]+", "", re.sub(r"\s*[(\[].*?[)\]]", "", title.lower()))
+
+
 def track_key(artist: str, title: str) -> str:
     return re.sub(r"[^\w]+", "", f"{artist}|{title}".lower(), flags=re.UNICODE)
+
+
+def name_key(name: str) -> str:
+    """'The Sigur Rós' and 'sigur ros' are the same artist."""
+    s = "".join(c for c in unicodedata.normalize("NFKD", name.lower()) if not unicodedata.combining(c))
+    return re.sub(r"[^\w]+", "", re.sub(r"^the\s+", "", s))
+
+
+def tag_hit(tags: set[str], wanted: set[str]) -> bool:
+    """'metal' matches 'black metal' and 'post-metal', not 'metalcore'."""
+    return any(re.search(rf"\b{re.escape(w)}\b", t) for w in wanted for t in tags)
 
 
 _db = None
@@ -350,6 +371,10 @@ def db():
             CREATE TABLE IF NOT EXISTS cache (url TEXT PRIMARY KEY, at REAL, body TEXT);
             CREATE TABLE IF NOT EXISTS picks (kind TEXT, id TEXT, at REAL, PRIMARY KEY (kind, id));
         """)
+        try:  # n = how many times it was picked; pre-2.2 databases lack it
+            _db.execute("ALTER TABLE picks ADD COLUMN n INTEGER NOT NULL DEFAULT 1")
+        except sqlite3.OperationalError:
+            pass
         _db.execute("DELETE FROM cache WHERE at < ?", (time.time() - 365 * 86400,))
         _db.commit()
     return _db
@@ -430,7 +455,7 @@ def known_artists() -> tuple[set[str], set[str]]:
     for page in range(5):
         artists = lb_top_artists("all_time", 1000, page * 1000)
         for a in artists:
-            names.add(a.get("artist_name", "").lower())
+            names.add(name_key(a.get("artist_name", "")))
             mbids.update(filter(None, [a.get("artist_mbid")] + (a.get("artist_mbids") or [])))
         if len(artists) < 1000:
             break
@@ -438,7 +463,7 @@ def known_artists() -> tuple[set[str], set[str]]:
     if nd:
         try:
             for a in nd.artists():
-                names.add(a.get("name", "").lower())
+                names.add(name_key(a.get("name", "")))
                 if a.get("musicBrainzId"):
                     mbids.add(a["musicBrainzId"])
         except HttpError as e:
@@ -452,11 +477,18 @@ def recently_picked(kind: str, days: float | None = None) -> set[str]:
     return {r[0] for r in db().execute("SELECT id FROM picks WHERE kind = ? AND at >= ?", (kind, since))}
 
 
+def struck_out() -> set[str]:
+    """Artists recommended twice that you never played or kept: they get no third chance.
+    (One you played is in your ListenBrainz history and excluded as known anyway.)"""
+    return {r[0] for r in db().execute("SELECT id FROM picks WHERE kind = 'artist' AND n >= 2")}
+
+
 def remember_picks(tracks: list[dict]) -> None:
     now = time.time()
     rows = [(k, v, now) for t in tracks for k, v in (("artist", t["_artist_mbid"]), ("recording", t["mbTrackId"]))
             if v]
-    db().executemany("INSERT OR REPLACE INTO picks VALUES (?, ?, ?)", rows)
+    db().executemany("INSERT INTO picks (kind, id, at) VALUES (?, ?, ?) "
+                     "ON CONFLICT (kind, id) DO UPDATE SET at = excluded.at, n = n + 1", rows)
     db().commit()
 
 
@@ -491,7 +523,8 @@ def walk(seeds: dict[str, float], hops: int, fanout: int, rng: random.Random) ->
 def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     rng = rng or random.Random()
     top = lb_top_artists(mix.seed_range) or lb_top_artists("all_time")
-    seeds = {a["artist_mbid"]: float(a.get("listen_count") or 1) for a in top if a.get("artist_mbid")}
+    # sqrt: an artist you play 25x more pulls 5x harder, not 25x, so one favourite cannot own the mix
+    seeds = {a["artist_mbid"]: math.sqrt(a.get("listen_count") or 1) for a in top if a.get("artist_mbid")}
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
@@ -499,11 +532,17 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     log(f"discovery {mix.name}: walking {mix.hops[1]} hop(s) out from {len(seeds)} seed artists")
 
     known_mbids, known_names = known_artists()
-    resting = recently_picked("artist", ARTIST_COOLDOWN_DAYS)
+    resting = recently_picked("artist", ARTIST_COOLDOWN_DAYS) | struck_out()
     lo, hi = mix.hops
-    pool = {m: c for m, c in walk(seeds, hi, max(mix.seeds, 10), rng).items()
-            if lo <= c["hop"] <= hi and m not in known_mbids and m not in resting
-            and c["name"].lower() not in known_names}
+    # the near neighbourhood runs dry under the cooldown (a daily mix spends ~1350 artists in 90 days),
+    # so a mix that would come out under half size walks up to two hops further
+    for hi in range(hi, hi + 3):
+        pool = {m: c for m, c in walk(seeds, hi, max(mix.seeds, 10), rng).items()
+                if lo <= c["hop"] <= hi and m not in known_mbids and m not in resting
+                and name_key(c["name"]) not in known_names}
+        if len(pool) >= (mix.tracks + mix.albums) // 2:
+            break
+        log(f"discovery {mix.name}: only {len(pool)} new artists within {hi} hop(s), walking further")
     if AVOID_TAGS or PREFER_TAGS:  # tags cost one MusicBrainz call per artist, so only the likeliest 80
         checked = {}
         for m in sorted(pool, key=lambda m: pool[m]["score"], reverse=True)[:80]:
@@ -511,8 +550,8 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                 tags = artist_tags(m)
             except HttpError:
                 tags = set()
-            if not tags & AVOID_TAGS:
-                checked[m] = dict(pool[m], score=pool[m]["score"] * (3 if tags & PREFER_TAGS else 1))
+            if not tag_hit(tags, AVOID_TAGS):
+                checked[m] = dict(pool[m], score=pool[m]["score"] * (3 if tag_hit(tags, PREFER_TAGS) else 1))
         pool = checked
     log(f"discovery {mix.name}: {len(pool)} new artists in reach")
 
@@ -531,8 +570,10 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                 got = [{"title": t.get("title", ""), "artist": artist, "mainArtist": artist, "release": album,
                         "mbTrackId": t.get("recording", {}).get("id", ""), "_artist_mbid": m}
                        for t in album_tracks(g["release_group"]["caa_release_mbid"])]
-                if 3 <= len(got) <= 25:  # an album, not a single or a box set
+                fresh = not any(t["mbTrackId"] in played or track_key(artist, t["title"]) in keys for t in got)
+                if 3 <= len(got) <= 25 and fresh:  # an album, not a single or a box set, and not one you had
                     log(f"discovery {mix.name}: album {artist} - {album}")
+                    keys.update(track_key(artist, t["title"]) for t in got)
                     tracks += got
                     albums += 1
                     continue
@@ -554,6 +595,95 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
         except HttpError as e:
             log(f"discovery: skipping artist {m}: {e}")
     return tracks
+
+
+def build_fresh(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    """Releases from the last two weeks by artists you play, whole, the artists you play most first.
+    Two weeks so a release ListenBrainz learns about late is still caught; one you had is skipped."""
+    data = cached(f"{LB_API}/user/{urllib.parse.quote(LB_USER)}/fresh_releases", 1,
+                  days=14, past="true", future="false")
+    releases = (data or {}).get("payload", {}).get("releases", []) if isinstance(data, dict) else data or []
+    played = recently_picked("recording")
+    nd = navidrome()
+    tracks: list[dict] = []
+    for r in sorted(releases, key=lambda r: (r.get("confidence") or 0, r.get("release_date", "")), reverse=True):
+        if len(tracks) >= mix.tracks:
+            break
+        if not r.get("release_mbid") or r.get("release_group_secondary_type") == "Compilation":
+            continue
+        artist = r.get("artist_credit_name", "")
+        try:
+            got = [{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
+                    "release": r.get("release_name", ""), "mbTrackId": t.get("recording", {}).get("id", ""),
+                    "_artist_mbid": ""}  # an artist you know: no cooldown, no strikes
+                   for t in album_tracks(r["release_mbid"])]
+        except HttpError as e:
+            log(f"discovery fresh: skipping {artist} - {r.get('release_name')}: {e}")
+            continue
+        if not got or len(got) > 25 or any(t["mbTrackId"] in played for t in got):
+            continue
+        if nd:  # already in your library, bought or grabbed by hand
+            try:
+                if any(title_key(s.get("album", "")) == title_key(r.get("release_name", ""))
+                       and name_key(s.get("artist", "")) == name_key(artist) for s in nd.songs_by(artist)):
+                    continue
+            except HttpError:
+                pass  # worst case it downloads twice
+        log(f"discovery fresh: {artist} - {r.get('release_name')} ({r.get('release_date')})")
+        tracks += got
+    return tracks
+
+
+def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    """One popular track you have never played (nor own) per artist you love."""
+    rng = rng or random.Random()
+    top = lb_top_artists(mix.seed_range)
+    seeds = {a["artist_mbid"]: math.sqrt(a.get("listen_count") or 1) for a in top if a.get("artist_mbid")}
+    if not seeds:
+        log("discovery: ListenBrainz has no artist statistics for you yet")
+        return []
+    # ponytail: ListenBrainz only computes your top 1000 recordings; Navidrome covers what you own
+    stats = cached(f"{LB_API}/stats/user/{urllib.parse.quote(LB_USER)}/recordings", 1,
+                   range="all_time", count=1000)
+    heard = {(name_key(r.get("artist_name", "")), title_key(r.get("track_name", "")))
+             for r in (stats or {}).get("payload", {}).get("recordings", [])}
+    played = recently_picked("recording")
+    nd = navidrome()
+    tracks: list[dict] = []
+    for m in weighted_sample(seeds, mix.seeds, rng):
+        if len(tracks) >= mix.tracks:
+            break
+        try:
+            recs = top_recordings(m)[mix.rank[0]:mix.rank[1]]
+            if not recs:
+                continue
+            artist = recs[0].get("artist_name", "")
+            own = set()
+            if nd:
+                try:
+                    own = {title_key(t.get("title", "")) for t in nd.songs_by(artist)
+                           if name_key(t.get("artist", "")) == name_key(artist)}
+                except HttpError as e:
+                    log(f"discovery deepcuts: Navidrome search for {artist} failed ({e}), skipping them")
+                    continue  # better no track than one you already own
+            fresh = [r for r in recs if r.get("recording_mbid") not in played
+                     and title_key(r.get("recording_name", "")) not in own
+                     and (name_key(artist), title_key(r.get("recording_name", ""))) not in heard]
+            if fresh:
+                r = rng.choice(fresh)
+                tracks.append({"title": r.get("recording_name", ""), "artist": artist, "mainArtist": artist,
+                               "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
+                               "_artist_mbid": ""})
+        except HttpError as e:
+            log(f"discovery: skipping artist {m}: {e}")
+    return tracks
+
+
+BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts}  # every other mix is a discovery walk
+
+
+def build(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    return BUILDERS.get(mix.name, build_mix)(mix, rng)
 
 
 # --------------------------------------------------------------------------
@@ -645,6 +775,11 @@ class Navidrome:
     def artists(self) -> list[dict]:
         idx = self.call("getArtists").get("artists", {}).get("index", []) or []
         return [a for i in idx for a in i.get("artist", []) or []]
+
+    def songs_by(self, artist: str) -> list[dict]:
+        """Songs matching an artist name (a search, so the caller checks the artist field)."""
+        return self.call("search3", query=artist, songCount=500, artistCount=0, albumCount=0
+                         ).get("searchResult3", {}).get("song", []) or []
 
     def starred(self) -> list[dict]:
         return self.call("getStarred2").get("starred2", {}).get("song", []) or []
@@ -885,11 +1020,14 @@ def step_mix(state: dict, mix: Mix) -> str:
     if st.get("playlist") == name:
         return "current"
     try:
-        tracks = build_mix(mix)
+        tracks = build(mix)
     except HttpError as e:
         log(f"discovery {mix.name}: ListenBrainz is not answering: {e}")
         return "failed"
-    if len(tracks) < min(5, mix.tracks):
+    if mix.name == "fresh" and not tracks:  # a quiet fortnight is not a failure; look again next tick
+        log("discovery fresh: nothing new from your artists yet")
+        return "current"
+    if len(tracks) < (1 if mix.name == "fresh" else min(5, mix.tracks)):
         log(f"discovery {mix.name}: only {len(tracks)} usable tracks; will retry on the next tick")
         return "failed"
     if not slskd_ready():
@@ -946,9 +1084,9 @@ def main() -> int:
     if cmd == "preview":  # what a mix would pick right now; nothing is downloaded or remembered
         mix = PRESETS.get(sys.argv[2] if len(sys.argv) > 2 else "weekly")
         if not (mix and LB_USER and LB_TOKEN):
-            print("usage: preview [daily|weekly|monthly], with LISTENBRAINZ_USER and LISTENBRAINZ_USER_TOKEN set")
+            print(f"usage: preview [{'|'.join(PRESETS)}], with LISTENBRAINZ_USER and LISTENBRAINZ_USER_TOKEN set")
             return 2
-        for t in build_mix(mix):
+        for t in build(mix):
             print(f"{t['artist']} - {t['title']}" + (f"  [{t['release']}]" if t["release"] else ""))
         return 0
     if cmd not in ("run", "prune"):

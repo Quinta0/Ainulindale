@@ -15,7 +15,31 @@ GRAPH = {"A": ["C", "D", "K"], "B": ["D", "E"], "C": ["F"], "D": ["G"], "E": ["H
 ALBUM_OF = {"F"}
 
 
+HEARD = [("nA", f"A-song{i}") for i in range(30) if i not in (1, 2)] + [("nB", f"B-song{i}") for i in range(30) if i != 5]
+RELEASES = [  # fresh_releases: W outranks X, C is a compilation, Y was already given, Z is in the library
+    {"artist_credit_name": "nX", "release_mbid": "rel-X", "release_name": "X-lp", "confidence": 1},
+    {"artist_credit_name": "nW", "release_mbid": "rel-W", "release_name": "W-lp", "confidence": 9},
+    {"artist_credit_name": "nC", "release_mbid": "rel-C", "release_name": "C-best", "confidence": 9,
+     "release_group_secondary_type": "Compilation"},
+    {"artist_credit_name": "nY", "release_mbid": "rel-Y", "release_name": "Y-lp", "confidence": 5},
+    {"artist_credit_name": "nZ", "release_mbid": "rel-Z", "release_name": "Z-lp", "confidence": 5},
+]
+
+
+class FakeNavidrome:
+    def artists(self):
+        return []
+
+    def songs_by(self, artist):
+        return {"nA": [{"artist": "nA", "title": "A-song1 (Live)", "album": "A-live"}],
+                "nZ": [{"artist": "The nZ", "title": "z", "album": "Z LP"}]}.get(artist, [])
+
+
 def fake_cached(url, ttl, **p):
+    if url.endswith("/fresh_releases"):
+        return {"payload": {"releases": RELEASES}}
+    if url.endswith("/recordings"):
+        return {"payload": {"recordings": [{"artist_name": a, "track_name": t} for a, t in HEARD]}}
     if "/stats/user/" in url:
         names = ["A", "B"] if p["range"] != "all_time" else ["A", "B", "K"]
         return {"payload": {"artists": [{"artist_mbid": n, "artist_name": f"n{n}", "listen_count": 10}
@@ -43,7 +67,12 @@ def artists(tracks):
     return {t["_artist_mbid"] for t in tracks}
 
 
-daily = d.build_mix(d.PRESETS["daily"], random.Random(1))
+def sized(name, n):  # the toy graph only has 3 artists per hop; a small mix does not need to widen
+    p = d.PRESETS[name]
+    return d.Mix(p.name, p.period, n, p.seed_range, p.seeds, p.hops, p.rank, p.albums)
+
+
+daily = d.build_mix(sized("daily", 3), random.Random(1))
 assert artists(daily) == {"C", "D", "E"}, artists(daily)  # close: hop 1 only, never known K or seeds
 assert len({d.track_key(t["artist"], t["title"]) for t in daily}) == len(daily)
 assert all(int(t["title"].split("song")[1]) < 3 for t in daily)  # daily takes the hits
@@ -54,7 +83,28 @@ assert sum(t["release"] == "F-lp" for t in monthly) == 5  # F came as a whole al
 assert all(int(t["title"].split("song")[1]) >= 3 for t in monthly if "song" in t["title"])  # and skips the hits
 
 d.remember_picks(daily)
-assert artists(d.build_mix(d.PRESETS["daily"], random.Random(2))) == set()  # recommended artists rest
+rested = d.build_mix(sized("daily", 3), random.Random(2))
+assert artists(rested) == {"F", "G", "H"}, artists(rested)  # C D E rest, so the mix walks one hop further
+
+d.ARTIST_COOLDOWN_DAYS = 0  # cooldown over: C D E get a second chance...
+assert artists(d.build_mix(sized("daily", 3), random.Random(3))) == {"C", "D", "E"}
+d.remember_picks(daily)  # ...and after a second unplayed recommendation, never a third
+assert artists(d.build_mix(sized("daily", 3), random.Random(4))) == {"F", "G", "H"}
+
+d.navidrome = FakeNavidrome
+d.remember_picks([{"_artist_mbid": "", "mbTrackId": "rel-Y-t0"}])
+fresh = d.build(d.PRESETS["fresh"])
+assert list(dict.fromkeys(t["release"] for t in fresh)) == ["W-lp", "X-lp"], fresh
+assert all(t["_artist_mbid"] == "" for t in fresh)  # artists you know never enter the cooldown
+
+deep = {t["artist"]: t["title"] for t in d.build(d.PRESETS["deepcuts"], random.Random(1))}
+assert deep["nA"] == "A-song2" and deep["nB"] == "B-song5", deep  # unheard, and not the live one you own
+assert set(deep) == {"nA", "nB", "nK"}, deep
+
+assert d.title_key("Closer (Remastered 2011)") == d.title_key("closer")
+assert d.tag_hit({"black metal"}, {"metal"}) and d.tag_hit({"post-metal"}, {"metal"})
+assert not d.tag_hit({"metalcore"}, {"metal"})
+assert d.name_key("The Sigur Rós") == d.name_key("sigur ros")
 
 for mix in d.PRESETS.values():  # names Explo produces are the names retention recognises
     pid, name = mix.ids(dt.date(2026, 11, 27))

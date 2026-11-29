@@ -36,7 +36,7 @@
 
   <Config Name="ListenBrainz user" Target="LISTENBRAINZ_USER" Default="" Mode="" Description="" Type="Variable" Display="always" Required="false" Mask="false"></Config>
   <Config Name="ListenBrainz token" Target="LISTENBRAINZ_USER_TOKEN" Default="" Mode="" Description="From listenbrainz.org/settings; needed for the discovery mixes" Type="Variable" Display="always" Required="false" Mask="true"></Config>
-  <Config Name="Discovery mixes" Target="DISCOVERY_MIXES" Default="weekly" Mode="" Description="Any of daily,weekly,monthly (slower = deeper). weekly:40 sets the track count; off disables" Type="Variable" Display="always" Required="false" Mask="false">weekly</Config>
+  <Config Name="Discovery mixes" Target="DISCOVERY_MIXES" Default="weekly" Mode="" Description="Any of daily,weekly,monthly (slower = deeper), fresh (new releases), deepcuts (unheard tracks by your artists). weekly:40 sets the track count; off disables" Type="Variable" Display="always" Required="false" Mask="false">weekly</Config>
   <Config Name="Avoid tags" Target="DISCOVERY_AVOID_TAGS" Default="" Mode="" Description="Comma-separated genres/tags the mixes never pick" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Prefer tags" Target="DISCOVERY_PREFER_TAGS" Default="" Mode="" Description="Comma-separated genres/tags the mixes lean towards" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 

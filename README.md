@@ -156,7 +156,7 @@ $MUSIC_PATH/
 
 ### 3. ProtonVPN key
 
-[account.proton.me](https://account.proton.me) → VPN → Downloads → WireGuard, pick a P2P server, copy `PrivateKey` into `.env`.
+[account.proton.me](https://account.proton.me) → VPN → Downloads → WireGuard, pick a P2P server, copy `PrivateKey` into `.env`. With `PORT_FORWARDING=true`, switch on **NAT-PMP (Port Forwarding)** before you download the config: a key made without it gets `connection refused` on port 5351 from Proton.
 
 ### 4. Navidrome
 

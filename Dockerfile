@@ -22,6 +22,9 @@ ENV SLSKD_VERSION=0.26.2 \
     WEB_DATA_PATH=/config/explo \
     WEB_ENV_PATH=/config/explo/.env \
     DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/dotnet \
+    # slskd is a Web SDK app, so it defaults to Server GC (heaps sized for a busy server); one user needs workstation GC
+    DOTNET_gcServer=0 \
+    DOTNET_GCConserveMemory=5 \
     # fixed choices the pipeline depends on, so an Unraid template only asks for your values
     VPN_SERVICE_PROVIDER=protonvpn \
     VPN_TYPE=wireguard \

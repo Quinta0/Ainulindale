@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<Maintainer>
+  <Icon>https://raw.githubusercontent.com/Quinta0/Ainulindale/main/docs/icon.png</Icon>
+  <Profile>Quinta0 maintains Ainulindale, a single container that brings weekly music discovery to Navidrome: ListenBrainz-driven mixes, downloaded through slskd over a ProtonVPN WireGuard tunnel. Open source under GPL v3; issues and ideas are welcome on GitHub.</Profile>
+  <WebPage>https://quinta0.github.io/Ainulindale/</WebPage>
+  <GitHub>https://github.com/Quinta0</GitHub>
+</Maintainer>

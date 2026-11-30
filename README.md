@@ -240,4 +240,4 @@ docker compose up -d
 
 ## License
 
-MIT. Do whatever you want with it.
+GNU GPL v3 — see [LICENSE](LICENSE). Copyright (c) 2026 Quintavalle Pietro.

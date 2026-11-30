@@ -12,10 +12,14 @@
   <Category>MediaApp:Music Downloaders:</Category>
   <WebUI>http://[IP]:[PORT:7288]/</WebUI>
   <Icon>https://raw.githubusercontent.com/Quinta0/Ainulindale/main/docs/icon.png</Icon>
-  <ExtraParams>--cap-add=NET_ADMIN --device=/dev/net/tun --restart=unless-stopped</ExtraParams>
+  <TemplateURL>https://raw.githubusercontent.com/Quinta0/Ainulindale/main/unraid/ainulindale.xml</TemplateURL>
+  <Requires>A ProtonVPN account (WireGuard, a P2P server), a Soulseek account and a Navidrome server; a ListenBrainz account for the discovery mixes.</Requires>
+  <ExtraParams>--cap-add=NET_ADMIN</ExtraParams>
+  <Changes>Full changelog: https://github.com/Quinta0/Ainulindale/releases</Changes>
 
   <Config Name="Config folder" Target="/config" Default="/mnt/user/appdata/Ainulindale/config" Mode="rw" Description="gluetun, slskd and Explo state plus the downloaded binaries" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/Ainulindale/config</Config>
   <Config Name="Music library" Target="/music" Default="" Mode="rw" Description="The same folder Navidrome reads as its library. Shared on Soulseek; downloads go to slskd/ and explo/ inside it" Type="Path" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="TUN device" Target="/dev/net/tun" Default="/dev/net/tun" Mode="" Description="Needed by the WireGuard tunnel" Type="Device" Display="advanced" Required="true" Mask="false">/dev/net/tun</Config>
   <Config Name="slskd web UI" Target="5030" Default="5030" Mode="tcp" Description="" Type="Port" Display="always" Required="true" Mask="false">5030</Config>
   <Config Name="Ainulindale web UI" Target="7288" Default="7288" Mode="tcp" Description="Status, runs and Soulseek search; log in with the slskd web username and password" Type="Port" Display="always" Required="true" Mask="false">7288</Config>
   <Config Name="Explo web UI port" Target="7289" Default="7289" Mode="tcp" Description="Only with Explo web UI = true" Type="Port" Display="advanced" Required="false" Mask="false">7289</Config>
@@ -43,6 +47,8 @@
   <Config Name="Discovery schedule" Target="DISCOVERY_SCHEDULE" Default="15 0 * * *" Mode="" Description="Cron, in the container's time zone" Type="Variable" Display="always" Required="false" Mask="false">15 0 * * *</Config>
   <Config Name="Weeks to keep" Target="KEEP_WEEKS" Default="2" Mode="" Description="Newest N playlists per source (days for the daily mix); older playlists and files are pruned, starred tracks move to Keepers/" Type="Variable" Display="always" Required="false" Mask="false">2</Config>
 
+  <Config Name="Keep favourites" Target="KEEP_FAVOURITES" Default="true" Mode="" Description="Starred tracks move to Keepers/ instead of being pruned" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="Artist cooldown (days)" Target="DISCOVERY_ARTIST_COOLDOWN_DAYS" Default="90" Mode="" Description="An artist picked by a mix is not picked again for this many days" Type="Variable" Display="advanced" Required="false" Mask="false">90</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="slskd and Explo run as this user" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
   <Config Name="Explo web UI" Target="EXPLO_WEB_UI" Default="false" Mode="" Description="Viewing only; set a login below when on" Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>

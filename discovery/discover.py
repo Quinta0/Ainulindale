@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -41,6 +42,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 # --------------------------------------------------------------------------
 # Configuration (all from environment, see .env.example)
@@ -137,6 +139,9 @@ def http_json(url, *, method="GET", headers=None, params=None, timeout=20, retri
             last = HttpError(f"HTTP {e.code} from {urllib.parse.urlsplit(url).netloc}")
             if e.code in (400, 401, 403, 404):
                 break
+            if e.code == 429 and attempt < retries:  # LB sends X-RateLimit-Reset-In, others Retry-After
+                wait = e.headers.get("Retry-After") or e.headers.get("X-RateLimit-Reset-In") or ""
+                time.sleep(min(int(wait), 60) if wait.isdigit() else 0)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
             last = HttpError(f"{type(e).__name__}: {e}")
         if attempt < retries:
@@ -368,6 +373,8 @@ def db():
         os.makedirs(CONFIG_DIR, exist_ok=True)
         _db = sqlite3.connect(DB_FILE, timeout=30)
         _db.executescript("""
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS cache (url TEXT PRIMARY KEY, at REAL, body TEXT);
             CREATE TABLE IF NOT EXISTS picks (kind TEXT, id TEXT, at REAL, PRIMARY KEY (kind, id));
         """)
@@ -380,6 +387,18 @@ def db():
     return _db
 
 
+_last_call: dict[str, float] = {}
+
+
+def pace(url: str) -> None:
+    """LB and MB both ask for at most one call per second, per host: wait only what is left of it."""
+    host = urllib.parse.urlsplit(url).netloc
+    wait = _last_call.get(host, 0) + 1 - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_call[host] = time.monotonic()
+
+
 def cached(url: str, ttl_days: float, **params):
     """GET with a SQLite cache. A stale copy beats nothing when the service is down."""
     key = f"{url}?{urllib.parse.urlencode(sorted(params.items()))}"
@@ -387,28 +406,21 @@ def cached(url: str, ttl_days: float, **params):
     if row and time.time() - row[0] < ttl_days * 86400:
         return json.loads(row[1])
     headers = {"Authorization": f"Token {LB_TOKEN}"} if LB_TOKEN and "listenbrainz.org" in url else {}
+    pace(url)
     try:
         data = http_json(url, params=params, headers=headers, timeout=30, allow_empty=True)
     except HttpError:
         if row:
             return json.loads(row[1])
         raise
-    finally:
-        time.sleep(1)  # LB and MB both ask for at most one call per second
     db().execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?)", (key, time.time(), json.dumps(data)))
     db().commit()
     return data
 
 
 def weighted_sample(weights: dict, k: int, rng: random.Random) -> list:
-    """k distinct keys, likelier the heavier they are. ponytail: O(k*n), fine for a few hundred artists."""
-    pool = {key: max(w, 1e-9) for key, w in weights.items()}
-    out = []
-    while pool and len(out) < k:
-        key = rng.choices(list(pool), weights=list(pool.values()))[0]
-        out.append(key)
-        del pool[key]
-    return out
+    """k distinct keys, likelier the heavier they are (Efraimidis-Spirakis: one key u^(1/w) each, take the top k)."""
+    return sorted(weights, key=lambda key: rng.random() ** (1 / max(weights[key], 1e-9)), reverse=True)[:k]
 
 
 def lb_top_artists(rng_name: str, count: int = 100, offset: int = 0) -> list[dict]:
@@ -449,6 +461,7 @@ def artist_tags(mbid: str) -> set[str]:
     return {t["name"].lower() for t in a.get("tags", []) + a.get("genres", []) if t.get("name")}
 
 
+@functools.cache  # once per run: every mix in a tick asks, and it costs up to 5 LB pages + a Navidrome scan
 def known_artists() -> tuple[set[str], set[str]]:
     """MBIDs and lower-cased names of everyone you have played or own."""
     mbids, names = set(), set()
@@ -492,12 +505,13 @@ def remember_picks(tracks: list[dict]) -> None:
     db().commit()
 
 
-def walk(seeds: dict[str, float], hops: int, fanout: int, rng: random.Random) -> dict[str, dict]:
-    """Breadth-first through similar artists: {mbid: {'name', 'hop', 'score'}} for everything reached."""
-    found: dict[str, dict] = {}
+def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
+    """Breadth-first through similar artists, one hop at a time: yields (hop, {mbid: {'name', 'hop', 'score'}})."""
     visited = set(seeds)
     frontier = dict(seeds)
-    for hop in range(1, hops + 1):
+    hop = 0
+    while True:
+        hop += 1
         nxt: dict[str, float] = {}
         names: dict[str, str] = {}
         for m in weighted_sample(frontier, fanout, rng):
@@ -511,13 +525,11 @@ def walk(seeds: dict[str, float], hops: int, fanout: int, rng: random.Random) ->
                     nxt[sm] = max(nxt.get(sm, 0.0), frontier[m] * s)
                     names[sm] = name
         if not nxt:
-            break
+            return
         top = max(nxt.values())
         frontier = {m: w / top for m, w in nxt.items()}
-        for m, w in frontier.items():
-            found[m] = {"name": names[m], "hop": hop, "score": w}
         visited |= set(nxt)
-    return found
+        yield hop, {m: {"name": names[m], "hop": hop, "score": w} for m, w in frontier.items()}
 
 
 def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
@@ -536,13 +548,16 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     lo, hi = mix.hops
     # the near neighbourhood runs dry under the cooldown (a daily mix spends ~1350 artists in 90 days),
     # so a mix that would come out under half size walks up to two hops further
-    for hi in range(hi, hi + 3):
-        pool = {m: c for m, c in walk(seeds, hi, max(mix.seeds, 10), rng).items()
-                if lo <= c["hop"] <= hi and m not in known_mbids and m not in resting
-                and name_key(c["name"]) not in known_names}
-        if len(pool) >= (mix.tracks + mix.albums) // 2:
+    pool: dict[str, dict] = {}
+    for hop, layer in walk(seeds, max(mix.seeds, 10), rng):
+        if hop >= lo:
+            pool.update({m: c for m, c in layer.items() if m not in known_mbids and m not in resting
+                         and name_key(c["name"]) not in known_names})
+        if hop < hi:
+            continue
+        if len(pool) >= (mix.tracks + mix.albums) // 2 or hop >= hi + 2:
             break
-        log(f"discovery {mix.name}: only {len(pool)} new artists within {hi} hop(s), walking further")
+        log(f"discovery {mix.name}: only {len(pool)} new artists within {hop} hop(s), walking further")
     if AVOID_TAGS or PREFER_TAGS:  # tags cost one MusicBrainz call per artist, so only the likeliest 80
         checked = {}
         for m in sorted(pool, key=lambda m: pool[m]["score"], reverse=True)[:80]:
@@ -899,7 +914,8 @@ def prune(dry: bool = False) -> None:
     doomed_folders: list[str] = []
     for label, pl_rx, dir_rx, keep in families():
         kept, old = split_keep([p["name"] for p in all_playlists], pl_rx, keep)
-        doomed_playlists += [p for p in all_playlists if p["name"] in old]
+        old_set = set(old)
+        doomed_playlists += [p for p in all_playlists if p["name"] in old_set]
         for name in kept:  # duplicates of a week that stays: keep the fullest copy only
             twins = sorted((p for p in all_playlists if p["name"] == name),
                            key=lambda p: int(p.get("songCount") or 0), reverse=True)
@@ -922,9 +938,10 @@ def prune(dry: bool = False) -> None:
         try:
             doomed_ids = {p["id"] for p in doomed_playlists}
             songs = nd.starred()
-            for p in all_playlists:
-                if p["id"] not in doomed_ids:
-                    songs += nd.playlist_entries(p["id"])
+            with ThreadPoolExecutor(8) as pool:  # one call per surviving playlist; Navidrome is local
+                for entries in pool.map(nd.playlist_entries,
+                                        [p["id"] for p in all_playlists if p["id"] not in doomed_ids]):
+                    songs += entries
             protected = {(int(s["size"]), str(s.get("suffix", "")).lower()) for s in songs if s.get("size")}
         except HttpError as e:
             log(f"prune: could not read favourites ({e}); keeping files this time to be safe")

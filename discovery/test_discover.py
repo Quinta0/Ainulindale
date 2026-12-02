@@ -101,6 +101,11 @@ deep = {t["artist"]: t["title"] for t in d.build(d.PRESETS["deepcuts"], random.R
 assert deep["nA"] == "A-song2" and deep["nB"] == "B-song5", deep  # unheard, and not the live one you own
 assert set(deep) == {"nA", "nB", "nK"}, deep
 
+rng = random.Random(0)  # weighted_sample: distinct keys, heavier ones first more often
+assert sorted(d.weighted_sample({"a": 1, "b": 2, "c": 3}, 5, rng)) == ["a", "b", "c"]
+share = sum(d.weighted_sample({"a": 9, "b": 1}, 1, rng) == ["a"] for _ in range(4000)) / 4000
+assert 0.87 < share < 0.93, share
+
 assert d.title_key("Closer (Remastered 2011)") == d.title_key("closer")
 assert d.tag_hit({"black metal"}, {"metal"}) and d.tag_hit({"post-metal"}, {"metal"})
 assert not d.tag_hit({"metalcore"}, {"metal"})

@@ -101,7 +101,7 @@ if [ ! -x "$BIN/yt-dlp" ]; then
   get https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp "$BIN/yt-dlp"
   chmod +x "$BIN/yt-dlp"
 else
-  yt-dlp -U >/dev/null 2>&1 && say "yt-dlp is up to date"
+  (yt-dlp -U >/dev/null 2>&1 && say "yt-dlp is up to date") & # not worth delaying slskd for
 fi
 # drop versions that are no longer pinned
 find "$BIN" -mindepth 1 -maxdepth 1 -type d \( -name 'slskd-*' -o -name 'explo-*' \) \
@@ -146,8 +146,11 @@ RUNNER
 # A tick's output goes to the container log and to a file the web UI shows.
 mkdir -p /config/logs
 LOG=/config/logs/discovery.log
-[ "$(stat -c %s $LOG 2>/dev/null || echo 0)" -gt 5000000 ] && mv $LOG $LOG.1
-echo "sh /run/ainulindale-py run 2>&1 | tee -a $LOG >> /proc/1/fd/1" > /run/ainulindale.job
+# rotated before each tick, not only at container start, so a long uptime cannot grow it forever
+cat > /run/ainulindale.job <<JOB
+[ "\$(stat -c %s $LOG 2>/dev/null || echo 0)" -gt 5000000 ] && mv $LOG $LOG.1
+sh /run/ainulindale-py run 2>&1 | tee -a $LOG >> /proc/1/fd/1
+JOB
 touch /config/explo/ainulindale.lock
 [ -n "$RUN" ] && chown "$PUID:$PGID" /config/explo/ainulindale.lock
 

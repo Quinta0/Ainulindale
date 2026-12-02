@@ -19,3 +19,6 @@ config/
 
 # Hallmark design-tool scratch
 .hallmark/
+
+# Python bytecode
+__pycache__/

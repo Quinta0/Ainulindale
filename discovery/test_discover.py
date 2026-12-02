@@ -109,6 +109,9 @@ d.lb_top_artists = lambda *_: [{"artist_mbid": m, "listen_count": 100} for m in 
 for seed in range(20):
     wide = d.build_mix(d.Mix("t", "day", 6, "week", 3, (1, 1), (0, 3), 0), random.Random(seed))
     assert len(wide) == 6 and sum(a.startswith("s") for a in artists(wide)) <= 4, artists(wide)
+# ...but when only that seed has new neighbours, the second pass still fills the mix
+GRAPH.update(T=[], U=[])
+assert len(d.build_mix(d.Mix("t", "day", 6, "week", 3, (1, 1), (0, 3), 0), random.Random(1))) == 6
 d.lb_top_artists = real_top
 d.known_artists.cache_clear()
 

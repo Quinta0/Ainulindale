@@ -646,16 +646,19 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     keys: set[str] = set()
     albums = 0
     singles = 0
-    # no seed may supply more than about twice its fair share, so one favourite cannot flood a mix
-    # with its own neighbourhood; ponytail: a hard cap, a mix in a tiny graph can come out short
+    # no seed supplies more than about twice its fair share, so one favourite cannot flood a mix with its
+    # own neighbourhood; when that leaves the mix short, a second pass fills it from whoever is left
     cap = max(2, math.ceil(2 * (mix.tracks + mix.albums) / len(seeds)))
     per_root: dict[str, int] = {}
-    for m in weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng):
+    order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
+    tried: set[str] = set()
+    for i, m in enumerate(order + order):
         if singles >= mix.tracks and albums >= mix.albums:
             break
         lineage = pool[m]["root"]
-        if per_root.get(lineage, 0) >= cap:
+        if m in tried or (i < len(order) and per_root.get(lineage, 0) >= cap):
             continue
+        tried.add(m)
         try:
             if albums < mix.albums and (g := top_album(m)):
                 artist = g.get("artist", {}).get("name") or pool[m]["name"]
@@ -690,6 +693,9 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                     break
         except HttpError as e:
             log(f"discovery: skipping artist {m}: {e}")
+    if singles < mix.tracks:
+        log(f"discovery {mix.name}: {singles} of {mix.tracks} tracks; the other {len(tried) - singles - albums} "
+            f"artists tried had nothing new in their top tracks")
     return tracks
 
 

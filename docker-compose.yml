@@ -40,7 +40,7 @@ services:
       LISTENBRAINZ_DISCOVERY: playlist
       LISTENBRAINZ_USER: ${LISTENBRAINZ_USER}
       LISTENBRAINZ_USER_TOKEN: ${LISTENBRAINZ_USER_TOKEN:-}
-      DISCOVERY_MIXES: ${DISCOVERY_MIXES:-weekly} # daily, weekly, monthly, fresh, deepcuts; ":N" sets the track count
+      DISCOVERY_MIXES: ${DISCOVERY_MIXES:-weekly} # daily, weekly, monthly, fresh, deepcuts, bridges; ":N" sets the track count
       DISCOVERY_AVOID_TAGS: ${DISCOVERY_AVOID_TAGS:-}
       DISCOVERY_PREFER_TAGS: ${DISCOVERY_PREFER_TAGS:-}
 

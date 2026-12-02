@@ -86,9 +86,12 @@ def playlists() -> dict:
 
 
 def playlist_tracks(pid: str) -> list:
+    pl = d.navidrome().call("getPlaylist", id=pid).get("playlist", {})
+    why = d.whys(pl.get("name", ""))  # how the engine found each track; matched by title, tags differ from LB's
     return [{"title": t.get("title", ""), "artist": t.get("artist", ""), "album": t.get("album", ""),
-             "duration": t.get("duration", 0), "starred": bool(t.get("starred"))}
-            for t in d.navidrome().playlist_entries(pid)]
+             "duration": t.get("duration", 0), "starred": bool(t.get("starred")),
+             "rating": t.get("userRating", 0), "why": why.get(d.title_key(t.get("title", "")), "")}
+            for t in pl.get("entry", []) or []]
 
 
 _previews: dict[str, subprocess.Popen] = {}

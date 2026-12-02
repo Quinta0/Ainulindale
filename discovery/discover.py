@@ -23,10 +23,12 @@ Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|mon
 
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -101,7 +103,7 @@ KEEP_FAVOURITES = env_bool("KEEP_FAVOURITES", True)
 PRUNE_LEGACY_JAMS = env_bool("PRUNE_LEGACY_JAMS", False)
 EXPLO_TIMEOUT_MIN = env_int("EXPLO_TIMEOUT_MINUTES", 480)
 
-USER_AGENT = "Ainulindale/2.1 ( https://github.com/Quinta0/Ainulindale )"  # the format LB and MB ask for
+USER_AGENT = "Ainulindale/2.3 ( https://github.com/Quinta0/Ainulindale )"  # the format LB and MB ask for
 AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff", ".ape"}
 
 
@@ -323,9 +325,10 @@ PRESETS = {
     "daily": Mix("daily", "day", 15, "week", 8, (1, 1), (0, 3), 0),
     "weekly": Mix("weekly", "week", 30, "month", 12, (1, 2), (0, 10), 1),
     "monthly": Mix("monthly", "month", 40, "half_yearly", 15, (2, 3), (3, 25), 2),
-    # not discovery walks, built by build_fresh / build_deepcuts below
+    # not discovery walks, built by build_fresh / build_deepcuts / build_bridges below
     "fresh": Mix("fresh", "week", 40, "all_time", 0, (0, 0), (0, 0), 0),           # new releases, whole
     "deepcuts": Mix("deepcuts", "month", 25, "all_time", 35, (0, 0), (0, 30), 0),  # unheard, by artists you play
+    "bridges": Mix("bridges", "week", 20, "all_time", 40, (1, 1), (0, 10), 0),     # between two far apart tastes
 }
 
 
@@ -377,12 +380,14 @@ def db():
             PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS cache (url TEXT PRIMARY KEY, at REAL, body TEXT);
             CREATE TABLE IF NOT EXISTS picks (kind TEXT, id TEXT, at REAL, PRIMARY KEY (kind, id));
+            CREATE TABLE IF NOT EXISTS why (playlist TEXT, title TEXT, why TEXT, at REAL, PRIMARY KEY (playlist, title));
         """)
         try:  # n = how many times it was picked; pre-2.2 databases lack it
             _db.execute("ALTER TABLE picks ADD COLUMN n INTEGER NOT NULL DEFAULT 1")
         except sqlite3.OperationalError:
             pass
         _db.execute("DELETE FROM cache WHERE at < ?", (time.time() - 365 * 86400,))
+        _db.execute("DELETE FROM why WHERE at < ?", (time.time() - 400 * 86400,))
         _db.commit()
     return _db
 
@@ -429,13 +434,13 @@ def lb_top_artists(rng_name: str, count: int = 100, offset: int = 0) -> list[dic
     return (data or {}).get("payload", {}).get("artists", [])
 
 
-def similar_artists(mbid: str) -> list[tuple[str, str, float]]:
-    """(mbid, name, similarity 0..1) for one artist, best first."""
+def similar_artists(mbid: str, limit: int = 40) -> list[tuple[str, str, float]]:
+    """(mbid, name, similarity 0..1) for one artist, best first (ListenBrainz gives up to 100)."""
     rows = [(a["artist_mbid"], a.get("name", ""), float(a.get("score") or 0))
             for a in cached(LB_SIMILAR, 30, artist_mbids=mbid, algorithm=LB_SIMILAR_ALGO) or []
             if a.get("artist_mbid") and a["artist_mbid"] != mbid]
     top = max((s for *_, s in rows), default=0) or 1
-    return [(m, n, s / top) for m, n, s in rows[:40]]
+    return [(m, n, s / top) for m, n, s in rows[:limit]]
 
 
 def top_recordings(mbid: str) -> list[dict]:
@@ -486,29 +491,35 @@ def known_artists() -> tuple[set[str], set[str]]:
 
 
 @functools.cache
-def taste() -> tuple[dict[str, float], dict[str, float]]:
-    """(liked, disliked): artist MBIDs with a strength 0..1, from your stars and 1-5 ratings in Navidrome.
+def taste() -> tuple[dict[str, float], dict[str, float], dict[str, str]]:
+    """(liked, disliked, names): artist MBIDs with a strength 0..1, from your stars and 1-5 ratings in Navidrome.
     A star counts as 5; an artist's rated songs are averaged and 3 is neutral, so 5 -> liked 1.0,
     4 -> liked 0.5, 2 -> disliked 0.5, 1 -> disliked 1.0."""
     nd = navidrome()
     if not nd:
-        return {}, {}
+        return {}, {}, {}
     try:
         ratings: dict[str, list[int]] = {}
         for song in nd.all_songs():
             r = 5 if song.get("starred") else int(song.get("userRating") or 0)
             if r and song.get("artistId"):
                 ratings.setdefault(song["artistId"], []).append(r)
-        mbids = {a["id"]: a["musicBrainzId"] for a in nd.artists() if a.get("musicBrainzId")}
+        library = [a for a in nd.artists() if a.get("musicBrainzId")]
     except HttpError as e:
         log(f"discovery: could not read your stars and ratings ({e}); seeding from ListenBrainz only")
-        return {}, {}
+        return {}, {}, {}
+    mbids = {a["id"]: a["musicBrainzId"] for a in library}
     liked, disliked = {}, {}
     for aid, rs in ratings.items():
         avg = sum(rs) / len(rs)
         if aid in mbids and avg != 3:
             (liked if avg > 3 else disliked)[mbids[aid]] = abs(avg - 3) / 2
-    return liked, disliked
+    return liked, disliked, {a["musicBrainzId"]: a.get("name", "") for a in library}
+
+
+def stars(strength: float) -> str:
+    """Liked strength back to the rating it came from: 1.0 -> '★5'."""
+    return f"★{round(3 + 2 * strength)}"
 
 
 def steer_away(pool: dict[str, dict], disliked: dict[str, float]) -> None:
@@ -557,17 +568,51 @@ def remember_picks(tracks: list[dict]) -> None:
     db().commit()
 
 
+def remember_why(playlist: str, tracks: list[dict]) -> None:
+    """How each track was found, for the web UI's playlist view (matched by title: tags differ from LB's)."""
+    now = time.time()
+    db().executemany("INSERT OR REPLACE INTO why VALUES (?, ?, ?, ?)",
+                     [(playlist, title_key(t["title"]), t["_why"], now) for t in tracks if t.get("_why")])
+    db().commit()
+
+
+def whys(playlist: str) -> dict[str, str]:
+    return dict(db().execute("SELECT title, why FROM why WHERE playlist = ?", (playlist,)))
+
+
+def playlist_comment(mix: Mix, tracks: list[dict]) -> str:
+    """One line for the Navidrome playlist, which phone clients show: where this mix came from."""
+    if mix.name == "fresh":
+        return "New releases by artists you play. Made by Ainulindale."
+    if mix.name == "deepcuts":
+        return "Hits you have not heard, by artists you love. Made by Ainulindale."
+    if mix.name == "bridges":
+        ends = collections.Counter(" and ".join(sorted((w.split(" ← ")[0], w.split(" → ")[-1])))
+                                   for w in (t.get("_why", "") for t in tracks) if " ← " in w)
+        top = [e for e, _ in ends.most_common(3)]
+        more = f", and {len(ends) - len(top)} more" if len(ends) > len(top) else ""
+        return f"Made by Ainulindale: artists between {'; '.join(top)}{more}. Star the bridges you like."
+    seeds = collections.Counter(t["_why"].split(" → ")[0] for t in tracks if t.get("_why"))
+    top = [s for s, _ in seeds.most_common(4)]
+    more = f" and {len(seeds) - len(top)} more" if len(seeds) > len(top) else ""
+    return f"Made by Ainulindale from {', '.join(top)}{more}. Star or rate tracks to steer the next one."
+
+
 def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
-    """Breadth-first through similar artists, one hop at a time: yields (hop, {mbid: {'name', 'hop', 'score'}})."""
+    """Breadth-first through similar artists, one hop at a time:
+    yields (hop, {mbid: {'name', 'hop', 'score', 'root', 'path'}}), path being the MBIDs from a seed to it."""
     visited = set(seeds)
     top = max(seeds.values(), default=1) or 1
     frontier = {m: w / top for m, w in seeds.items()}
-    root = {m: m for m in seeds}  # the seed each artist mostly came from, so no single seed owns a mix
+    # the route each artist was mostly reached by: its first MBID is the seed, so no single seed owns a mix,
+    # and the whole of it is the "why" shown next to a track
+    path = {m: [m] for m in seeds}
     hop = 0
     while True:
         hop += 1
         nxt: dict[str, float] = {}
         best: dict[str, float] = {}
+        parent: dict[str, str] = {}
         names: dict[str, str] = {}
         for m in weighted_sample(frontier, fanout, rng):
             try:
@@ -584,13 +629,15 @@ def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
                 nxt[sm] = nxt.get(sm, 0.0) + c
                 names[sm] = name
                 if c > best.get(sm, 0.0):
-                    best[sm], root[sm] = c, root[m]
+                    best[sm], parent[sm] = c, m
         if not nxt:
             return
         top = max(nxt.values())
         frontier = {m: w / top for m, w in nxt.items()}
         visited |= set(nxt)
-        yield hop, {m: {"name": names[m], "hop": hop, "score": w, "root": root[m]} for m, w in frontier.items()}
+        path.update({m: path[parent[m]] + [m] for m in nxt})
+        yield hop, {m: {"name": names[m], "hop": hop, "score": w, "root": path[m][0], "path": path[m]}
+                    for m, w in frontier.items()}
 
 
 def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
@@ -601,7 +648,9 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
-    liked, disliked = taste()
+    liked, disliked, liked_names = taste()
+    label = {a["artist_mbid"]: a.get("artist_name", "") for a in top if a.get("artist_mbid")}
+    label.update({m: f"{liked_names.get(m) or label.get(m, '?')} {stars(w)}" for m, w in liked.items()})
     heaviest = max(seeds.values())
     for m, strength in liked.items():  # a 5-star (or starred) artist pulls as hard as your most played one
         seeds[m] = max(seeds.get(m, 0.0), heaviest * strength)
@@ -620,6 +669,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     # so a mix that would come out under half size walks up to two hops further
     pool: dict[str, dict] = {}
     for hop, layer in walk(seeds, max(mix.seeds, 10), rng):
+        label.update({m: c["name"] for m, c in layer.items() if m not in label})
         if hop >= lo:
             pool.update({m: c for m, c in layer.items() if m not in known_mbids and m not in resting
                          and name_key(c["name"]) not in known_names})
@@ -651,6 +701,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     cap = max(2, math.ceil(2 * (mix.tracks + mix.albums) / len(seeds)))
     per_root: dict[str, int] = {}
     order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
+    why = {m: " → ".join(label.get(x) or "?" for x in pool[m]["path"]) for m in order}
     tried: set[str] = set()
     for i, m in enumerate(order + order):
         if singles >= mix.tracks and albums >= mix.albums:
@@ -665,7 +716,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                 album = g["release_group"].get("name", "")
                 got = unique_titles([{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
                                       "release": album, "mbTrackId": t.get("recording", {}).get("id", ""),
-                                      "_artist_mbid": m}
+                                      "_artist_mbid": m, "_why": why[m]}
                                      for t in album_tracks(g["release_group"]["caa_release_mbid"])])
                 fresh = not any(t["mbTrackId"] in played or track_key(artist, t["title"]) in keys for t in got)
                 if 3 <= len(got) <= 25 and fresh:  # an album, not a single or a box set, and not one you had
@@ -687,7 +738,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                     keys.add(k)
                     tracks.append({"title": title, "artist": artist, "mainArtist": artist,
                                    "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
-                                   "_artist_mbid": m})
+                                   "_artist_mbid": m, "_why": why[m]})
                     singles += 1
                     per_root[lineage] = per_root.get(lineage, 0) + 1
                     break
@@ -718,7 +769,8 @@ def build_fresh(mix: Mix, rng: random.Random | None = None) -> list[dict]:
             got = unique_titles([{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
                                   "release": r.get("release_name", ""),
                                   "mbTrackId": t.get("recording", {}).get("id", ""),
-                                  "_artist_mbid": ""}  # an artist you know: no cooldown, no strikes
+                                  "_artist_mbid": "",  # an artist you know: no cooldown, no strikes
+                                  "_why": f"new from {artist}, whom you play"}
                                  for t in album_tracks(r["release_mbid"])])
         except HttpError as e:
             log(f"discovery fresh: skipping {artist} - {r.get('release_name')}: {e}")
@@ -745,7 +797,7 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
-    liked, disliked = taste()
+    liked, disliked, _ = taste()
     heaviest = max(seeds.values())
     seeds.update({m: max(seeds.get(m, 0.0), heaviest * w) for m, w in liked.items()})
     seeds = {m: w for m, w in seeds.items() if m not in disliked}
@@ -757,6 +809,7 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     played = recently_picked("recording")
     nd = navidrome()
     tracks: list[dict] = []
+    given: set[str] = set()
     for m in weighted_sample(seeds, mix.seeds, rng):
         if len(tracks) >= mix.tracks:
             break
@@ -765,6 +818,8 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
             if not recs:
                 continue
             artist = recs[0].get("artist_name", "")
+            if name_key(artist) in given:  # two seed MBIDs can share one credit ("A & B")
+                continue
             own = set()
             if nd:
                 try:
@@ -778,15 +833,82 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                      and (name_key(artist), title_key(r.get("recording_name", ""))) not in heard]
             if fresh:
                 r = rng.choice(fresh)
+                given.add(name_key(artist))
                 tracks.append({"title": r.get("recording_name", ""), "artist": artist, "mainArtist": artist,
                                "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
-                               "_artist_mbid": ""})
+                               "_artist_mbid": "", "_why": f"a {artist} hit you have not heard"
+                               + (f", and you rated them {stars(liked[m])}" if m in liked else "")})
         except HttpError as e:
             log(f"discovery: skipping artist {m}: {e}")
     return tracks
 
 
-BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts}  # every other mix is a discovery walk
+def build_bridges(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    """Artists that sit between two parts of your taste that never meet: similar to two of your artists
+    whose own neighbourhoods barely overlap (your anime soundtracks and your post-punk, say)."""
+    rng = rng or random.Random()
+    top = lb_top_artists(mix.seed_range)
+    liked, disliked, liked_names = taste()
+    label = {a["artist_mbid"]: a.get("artist_name", "") for a in top if a.get("artist_mbid")}
+    label.update({m: f"{liked_names.get(m) or label.get(m, '?')} {stars(w)}" for m, w in liked.items()})
+    seeds = [m for m in dict.fromkeys([*list(label)[:mix.seeds], *liked]) if m not in disliked]
+    near: dict[str, dict[str, float]] = {}
+    names: dict[str, str] = {}
+    for m in seeds:  # the full 100 neighbours: two far apart scenes share only a few
+        try:
+            sims = similar_artists(m, 100)
+        except HttpError as e:
+            log(f"discovery bridges: similar artists for {m} failed: {e}")
+            continue
+        near[m] = {sm: s for sm, _, s in sims}
+        names.update({sm: n for sm, n, _ in sims})
+    if len(near) < 2:
+        log("discovery bridges: needs at least two artists with ListenBrainz data")
+        return []
+
+    known_mbids, known_names = known_artists()
+    off_limits = known_mbids | recently_picked("artist", ARTIST_COOLDOWN_DAYS) | struck_out() | set(near)
+    best: dict[str, tuple[float, str, str]] = {}  # bridge -> (score, one side, other side)
+    for a, b in itertools.combinations(near, 2):
+        na, nb = near[a], near[b]
+        if b in na or a in nb:
+            continue  # neighbours already: nothing to bridge
+        shared = na.keys() & nb.keys()
+        gap = 1 - len(shared) / len(na.keys() | nb.keys())
+        if not shared or gap < 0.8:  # ponytail: 0.8 = fewer than ~1 in 9 neighbours shared, i.e. one scene
+            continue
+        for x in shared:
+            score = na[x] * nb[x] * gap
+            if score > best.get(x, (0.0,))[0] and x not in off_limits and name_key(names[x]) not in known_names:
+                best[x] = (score, a, b)
+    log(f"discovery bridges: {len(best)} artists between {len(near)} of yours")
+
+    played = recently_picked("recording")
+    tracks: list[dict] = []
+    pairs: set[frozenset] = set()
+    order = weighted_sample({x: v[0] for x, v in best.items()}, len(best), rng)
+    for i, x in enumerate(order + order):  # one bridge per pair of your artists first, then fill up
+        if len(tracks) >= mix.tracks:
+            break
+        _, a, b = best[x]
+        if (i < len(order) and frozenset((a, b)) in pairs) or any(t["_artist_mbid"] == x for t in tracks):
+            continue
+        try:
+            recs = [r for r in top_recordings(x) if r.get("recording_mbid") not in played][mix.rank[0]:mix.rank[1]]
+        except HttpError as e:
+            log(f"discovery bridges: skipping artist {x}: {e}")
+            continue
+        recs = [r for r in recs if r.get("artist_name") and r.get("recording_name")]
+        if recs:
+            r = rng.choice(recs)
+            pairs.add(frozenset((a, b)))
+            tracks.append({"title": r["recording_name"], "artist": r["artist_name"], "mainArtist": r["artist_name"],
+                           "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"], "_artist_mbid": x,
+                           "_why": f"{label.get(a) or '?'} ← {names[x]} → {label.get(b) or '?'}"})
+    return tracks
+
+
+BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts, "bridges": build_bridges}  # the rest walk
 
 
 def build(mix: Mix, rng: random.Random | None = None) -> list[dict]:
@@ -1158,6 +1280,15 @@ def step_mix(state: dict, mix: Mix) -> str:
         log(f"Explo exited with code {rc} on {name}")
         return "failed"
     remember_picks(tracks)
+    remember_why(name, tracks)
+    nd = navidrome()
+    if nd:
+        try:
+            for p in nd.playlists():
+                if p["name"] == name:
+                    nd.call("updatePlaylist", playlistId=p["id"], comment=playlist_comment(mix, tracks))
+        except HttpError as e:
+            log(f"discovery {mix.name}: could not set the playlist comment ({e})")
     st.update({"playlist": name, "tracks": len(tracks), "imported_at": dt.datetime.now().isoformat(timespec="seconds")})
     save_state(state)
     return "imported"
@@ -1206,8 +1337,12 @@ def main() -> int:
         if not (mix and LB_USER and LB_TOKEN):
             print(f"usage: preview [{'|'.join(PRESETS)}], with LISTENBRAINZ_USER and LISTENBRAINZ_USER_TOKEN set")
             return 2
+        last = None
         for t in build(mix):
             print(f"{t['artist']} - {t['title']}" + (f"  [{t['release']}]" if t["release"] else ""))
+            if t.get("_why") and t["_why"] != last:  # once per album, not on every track of it
+                print(f"    why: {t['_why']}")
+            last = t.get("_why")
         return 0
     if cmd not in ("run", "prune"):
         print(__doc__)

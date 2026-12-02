@@ -98,7 +98,7 @@ docker compose up -d</code></pre>
         </svg>
         <ol class="steps">
           <li><h3>ListenBrainz</h3><p>Is there a new Weekly Exploration?</p><span class="mono">imported, current or waiting</span></li>
-          <li><h3>Mixes</h3><p>Our own picks, near or far.</p><span class="mono">daily · weekly · monthly · fresh · deepcuts</span></li>
+          <li><h3>Mixes</h3><p>Our own picks, near or far.</p><span class="mono">daily · weekly · monthly · fresh · deepcuts · bridges</span></li>
           <li><h3>Preflight</h3><p>slskd logged in, or wait.</p><span class="mono">LoggedIn</span></li>
           <li><h3>Explo</h3><p>FLAC first, YouTube last.</p><span class="mono">flac, wav, mp3 ≥ 320</span></li>
           <li><h3>Navidrome</h3><p>The playlist appears.</p><span class="mono">Discovery-Weekly-2026-Week48</span></li>
@@ -111,8 +111,8 @@ docker compose up -d</code></pre>
   <section id="mixes">
     <div class="container">
       <div class="head" data-reveal>
-        <div><p class="mark">02</p><h2>Five mixes, near to far</h2></div>
-        <p class="lead">The slower the mix, the further it wanders from what you play. Two stay with your own artists.</p>
+        <div><p class="mark">02</p><h2>Six mixes, near to far</h2></div>
+        <p class="lead">The slower the mix, the further it wanders from what you play. Two stay with your own artists. Every pick shows the route that found it, and your stars and ratings steer the next one.</p>
       </div>
       <ul class="mixes" data-reveal>
         <li class="card">
@@ -134,6 +134,10 @@ docker compose up -d</code></pre>
         <li class="card">
           <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false"><circle class="ring" cx="60" cy="60" r="16"/><circle class="you" cx="60" cy="60" r="6"/><circle class="sat" cx="76" cy="60" r="3.5"/><circle class="sat" cx="44" cy="60" r="3"/></svg>
           <h3>Deep cuts</h3><p>Songs you never played, by artists you love.</p><span class="label">Every month · your artists</span>
+        </li>
+        <li class="card">
+          <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false"><circle class="ring" cx="32" cy="60" r="20"/><circle class="ring" cx="88" cy="60" r="20"/><circle class="you" cx="32" cy="60" r="5"/><circle class="you" cx="88" cy="60" r="5"/><circle class="sat" cx="60" cy="60" r="4"/></svg>
+          <h3>Bridges</h3><p>Artists between two parts of your taste that never meet.</p><span class="label">Every week · between your artists</span>
         </li>
       </ul>
     </div>
@@ -210,7 +214,7 @@ NAVIDROME_URL=http://192.168.1.10:4533
 NAVIDROME_USERNAME=
 LISTENBRAINZ_USER=
 LISTENBRAINZ_USER_TOKEN=
-DISCOVERY_MIXES=weekly,fresh,deepcuts
+DISCOVERY_MIXES=weekly,fresh,deepcuts,bridges
 MUSIC_PATH=/mnt/user/Music</code></pre></figure>
     </div>
   </section>

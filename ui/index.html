@@ -160,6 +160,7 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
 .tracks li::before { content: counter(t); text-align: right; color: var(--text-tertiary); font: 400 12px/20px var(--font-mono); }
 .tracks li.empty::before { content: none; }
 .tracks .sub { display: block; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.tracks .why { font-style: italic; }
 .tracks .dur { color: var(--text-tertiary); font: 400 12px/20px var(--font-mono); }
 .tracks .star { color: var(--paint-text); }
 
@@ -388,6 +389,7 @@ const SOURCES = [ // order on the shelf
   ['monthly', 'Monthly mix', /^Discovery-Monthly-(\d{4})-Month(\d+)$/],
   ['fresh', 'New releases', /^Discovery-Fresh-(\d{4})-Week(\d+)$/],
   ['deepcuts', 'Deep cuts', /^Discovery-Deepcuts-(\d{4})-Month(\d+)$/],
+  ['bridges', 'Bridges', /^Discovery-Bridges-(\d{4})-Week(\d+)$/],
   ['lb', 'Weekly Exploration', /^Weekly-Exploration-(\d{4})-Week(\d+)$/],
   ['lastfm', 'Last.fm, retired', /^Lastfm-Recommended-(\d{4})-Week(\d+)$/],
 ];
@@ -467,7 +469,9 @@ function card(p, navidrome) {
       const tracks = await api(`/api/playlist?id=${encodeURIComponent(p.id)}`);
       list.replaceChildren(...tracks.map((t) => el('li', {},
         el('span', {}, t.title, t.starred ? el('span', { className: 'star', title: 'Starred: kept when this playlist is pruned', textContent: ' ★' }) : '',
-          el('span', { className: 'sub', textContent: [t.artist, t.album].filter(Boolean).join(' · ') })),
+          t.rating ? el('span', { className: 'star', title: `Rated ${t.rating} of 5${t.rating >= 4 ? ": kept when this playlist is pruned" : ""}`, textContent: ` ${'★'.repeat(t.rating)}` }) : '',
+          el('span', { className: 'sub', textContent: [t.artist, t.album].filter(Boolean).join(' · ') }),
+          t.why ? el('span', { className: 'sub why', title: 'How Ainulindale found this track', textContent: `via ${t.why}` }) : ''),
         el('span', { className: 'dur', textContent: mmss(t.duration) }))));
     } catch (e) { list.replaceChildren(el('li', { className: 'warn', textContent: e.message })); }
   });

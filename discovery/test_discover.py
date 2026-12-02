@@ -72,6 +72,32 @@ def sized(name, n):  # the toy graph only has 3 artists per hop; a small mix doe
     return d.Mix(p.name, p.period, n, p.seed_range, p.seeds, p.hops, p.rank, p.albums)
 
 
+class Stars:  # you starred a song by X, an artist ListenBrainz has never seen you play
+    def starred(self): return [{"artistId": "nd-x"}]
+    def artists(self): return [{"id": "nd-x", "name": "nX", "musicBrainzId": "X"}]
+
+
+GRAPH["X"] = ["Q"]
+d.navidrome = Stars
+assert "Q" in artists(d.build_mix(sized("daily", 4), random.Random(1)))  # stars steer the walk
+d.navidrome = lambda: None
+d.loved_artists.cache_clear()
+d.known_artists.cache_clear()
+
+# consensus: D is similar to both seeds, so it outranks C, which only A knows
+layer = next(d.walk({"A": 1, "B": 1}, 2, random.Random(1)))[1]
+assert layer["D"]["score"] > layer["C"]["score"], layer
+
+# diversity: a seed with a huge neighbourhood still supplies at most its share (cap 4 of 6 here)
+GRAPH.update(S=[f"s{i}" for i in range(20)], T=["t0", "t1", "t2"], U=["u0", "u1", "u2"])
+real_top = d.lb_top_artists
+d.lb_top_artists = lambda *_: [{"artist_mbid": m, "listen_count": 100} for m in "STU"]
+for seed in range(20):
+    wide = d.build_mix(d.Mix("t", "day", 6, "week", 3, (1, 1), (0, 3), 0), random.Random(seed))
+    assert len(wide) == 6 and sum(a.startswith("s") for a in artists(wide)) <= 4, artists(wide)
+d.lb_top_artists = real_top
+d.known_artists.cache_clear()
+
 daily = d.build_mix(sized("daily", 3), random.Random(1))
 assert artists(daily) == {"C", "D", "E"}, artists(daily)  # close: hop 1 only, never known K or seeds
 assert len({d.track_key(t["artist"], t["title"]) for t in daily}) == len(daily)

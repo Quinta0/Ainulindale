@@ -485,6 +485,20 @@ def known_artists() -> tuple[set[str], set[str]]:
     return mbids, names
 
 
+@functools.cache
+def loved_artists() -> set[str]:
+    """MBIDs of artists whose songs you starred in Navidrome: the clearest 'more like this' there is."""
+    nd = navidrome()
+    if not nd:
+        return set()
+    try:
+        ids = {s.get("artistId") for s in nd.starred()}
+        return {a["musicBrainzId"] for a in nd.artists() if a.get("id") in ids and a.get("musicBrainzId")}
+    except HttpError as e:
+        log(f"discovery: could not read your starred songs ({e}); seeding from ListenBrainz only")
+        return set()
+
+
 def recently_picked(kind: str, days: float | None = None) -> set[str]:
     since = 0 if days is None else time.time() - days * 86400
     return {r[0] for r in db().execute("SELECT id FROM picks WHERE kind = ? AND at >= ?", (kind, since))}
@@ -508,11 +522,14 @@ def remember_picks(tracks: list[dict]) -> None:
 def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
     """Breadth-first through similar artists, one hop at a time: yields (hop, {mbid: {'name', 'hop', 'score'}})."""
     visited = set(seeds)
-    frontier = dict(seeds)
+    top = max(seeds.values(), default=1) or 1
+    frontier = {m: w / top for m, w in seeds.items()}
+    root = {m: m for m in seeds}  # the seed each artist mostly came from, so no single seed owns a mix
     hop = 0
     while True:
         hop += 1
         nxt: dict[str, float] = {}
+        best: dict[str, float] = {}
         names: dict[str, str] = {}
         for m in weighted_sample(frontier, fanout, rng):
             try:
@@ -521,15 +538,21 @@ def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
                 log(f"discovery: similar artists for {m} failed: {e}")
                 continue
             for sm, name, s in sims:
-                if sm not in visited:
-                    nxt[sm] = max(nxt.get(sm, 0.0), frontier[m] * s)
-                    names[sm] = name
+                if sm in visited:
+                    continue
+                c = frontier[m] * s
+                # summed, then normalised below: an artist similar to several of yours beats one
+                # equally close to just one (noisy-or would saturate: each artist's best match is 1.0)
+                nxt[sm] = nxt.get(sm, 0.0) + c
+                names[sm] = name
+                if c > best.get(sm, 0.0):
+                    best[sm], root[sm] = c, root[m]
         if not nxt:
             return
         top = max(nxt.values())
         frontier = {m: w / top for m, w in nxt.items()}
         visited |= set(nxt)
-        yield hop, {m: {"name": names[m], "hop": hop, "score": w} for m, w in frontier.items()}
+        yield hop, {m: {"name": names[m], "hop": hop, "score": w, "root": root[m]} for m, w in frontier.items()}
 
 
 def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
@@ -540,6 +563,9 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
+    heaviest = max(seeds.values())
+    for m in loved_artists():  # a starred artist pulls as hard as your most played one
+        seeds[m] = max(seeds.get(m, 0.0), heaviest)
     seeds = {m: seeds[m] for m in weighted_sample(seeds, mix.seeds, rng)}
     log(f"discovery {mix.name}: walking {mix.hops[1]} hop(s) out from {len(seeds)} seed artists")
 
@@ -575,9 +601,16 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     keys: set[str] = set()
     albums = 0
     singles = 0
+    # no seed may supply more than about twice its fair share, so one favourite cannot flood a mix
+    # with its own neighbourhood; ponytail: a hard cap, a mix in a tiny graph can come out short
+    cap = max(2, math.ceil(2 * (mix.tracks + mix.albums) / len(seeds)))
+    per_root: dict[str, int] = {}
     for m in weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng):
         if singles >= mix.tracks and albums >= mix.albums:
             break
+        lineage = pool[m]["root"]
+        if per_root.get(lineage, 0) >= cap:
+            continue
         try:
             if albums < mix.albums and (g := top_album(m)):
                 artist = g.get("artist", {}).get("name") or pool[m]["name"]
@@ -591,6 +624,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                     keys.update(track_key(artist, t["title"]) for t in got)
                     tracks += got
                     albums += 1
+                    per_root[lineage] = per_root.get(lineage, 0) + 1
                     continue
             if singles >= mix.tracks:
                 continue
@@ -606,6 +640,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                                    "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
                                    "_artist_mbid": m})
                     singles += 1
+                    per_root[lineage] = per_root.get(lineage, 0) + 1
                     break
         except HttpError as e:
             log(f"discovery: skipping artist {m}: {e}")

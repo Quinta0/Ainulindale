@@ -207,7 +207,7 @@ d.navidrome = lambda: None
 GRAPH.update(J=[f"j{i}" for i in range(9)] + ["Br", "M"], P=[f"p{i}" for i in range(9)] + ["Br", "M", "O"],
              Q=[f"p{i}" for i in range(9)] + ["O"])
 real_top, real_known = d.lb_top_artists, d.known_artists
-d.lb_top_artists = lambda *_: [{"artist_mbid": m, "artist_name": f"n{m}", "listen_count": 9} for m in "JPQ"]
+d.lb_top_artists = lambda *_: [{"artist_mbid": m, "artist_name": f"n{m}", "listen_count": 9} for m in "JPQNL"]  # N, L: no neighbours on ListenBrainz at all
 d.known_artists = lambda: ({"M"}, set())
 bridges = d.build(d.PRESETS["bridges"], random.Random(1))
 assert artists(bridges) == {"Br"}, bridges

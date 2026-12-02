@@ -874,8 +874,10 @@ def build_bridges(mix: Mix, rng: random.Random | None = None) -> list[dict]:
         if b in na or a in nb:
             continue  # neighbours already: nothing to bridge
         shared = na.keys() & nb.keys()
+        if not shared:  # also when ListenBrainz knows no neighbours for either of them
+            continue
         gap = 1 - len(shared) / len(na.keys() | nb.keys())
-        if not shared or gap < 0.8:  # ponytail: 0.8 = fewer than ~1 in 9 neighbours shared, i.e. one scene
+        if gap < 0.8:  # ponytail: 0.8 = fewer than ~1 in 9 neighbours shared, i.e. one scene
             continue
         for x in shared:
             score = na[x] * nb[x] * gap

@@ -93,7 +93,7 @@ main > section:last-child { padding-bottom: var(--space-10); }
 .js .score.is-in .score__notes circle { opacity: 1; }
 
 /* mixes: distance from your taste, drawn still */
-.mixes { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--space-5); }
+.mixes { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-5); }
 .mixes svg { display: block; width: 100%; max-width: 120px; aspect-ratio: 1; margin-bottom: var(--space-6); }
 .mixes p { margin: var(--space-2) 0 var(--space-4); font-size: 14px; line-height: 20px; color: var(--text-secondary); }
 .ring { fill: none; stroke: var(--paint-text); stroke-width: 1.5; }

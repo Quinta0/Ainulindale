@@ -202,6 +202,19 @@ assert Library.deleted == ["p1"] and not os.path.exists(old_week), Library.delet
 assert os.listdir(d.KEEPERS_DIR) == ["loved.mp3"]
 d.navidrome = lambda: None
 
+# bridges: J (anime) and P (post-punk) share nothing but Br, so Br is the bridge. M is a bridge too but
+# you know it already; O is shared by P and Q, two seeds from one scene (they share most neighbours)
+GRAPH.update(J=[f"j{i}" for i in range(9)] + ["Br", "M"], P=[f"p{i}" for i in range(9)] + ["Br", "M", "O"],
+             Q=[f"p{i}" for i in range(9)] + ["O"])
+real_top, real_known = d.lb_top_artists, d.known_artists
+d.lb_top_artists = lambda *_: [{"artist_mbid": m, "artist_name": f"n{m}", "listen_count": 9} for m in "JPQ"]
+d.known_artists = lambda: ({"M"}, set())
+bridges = d.build(d.PRESETS["bridges"], random.Random(1))
+assert artists(bridges) == {"Br"}, bridges
+assert bridges[0]["_why"] == "nJ ← nBr → nP", bridges[0]["_why"]
+assert d.playlist_comment(d.PRESETS["bridges"], bridges).startswith("Made by Ainulindale: artists between nJ and nP")
+d.lb_top_artists, d.known_artists = real_top, real_known
+
 for mix in d.PRESETS.values():  # names Explo produces are the names retention recognises
     pid, name = mix.ids(dt.date(2026, 11, 27))
     fam = next(f for f in d.families() if f[0].startswith(mix.name))

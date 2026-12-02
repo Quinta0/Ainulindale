@@ -28,6 +28,7 @@ import datetime as dt
 import fcntl
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -324,9 +325,10 @@ PRESETS = {
     "daily": Mix("daily", "day", 15, "week", 8, (1, 1), (0, 3), 0),
     "weekly": Mix("weekly", "week", 30, "month", 12, (1, 2), (0, 10), 1),
     "monthly": Mix("monthly", "month", 40, "half_yearly", 15, (2, 3), (3, 25), 2),
-    # not discovery walks, built by build_fresh / build_deepcuts below
+    # not discovery walks, built by build_fresh / build_deepcuts / build_bridges below
     "fresh": Mix("fresh", "week", 40, "all_time", 0, (0, 0), (0, 0), 0),           # new releases, whole
     "deepcuts": Mix("deepcuts", "month", 25, "all_time", 35, (0, 0), (0, 30), 0),  # unheard, by artists you play
+    "bridges": Mix("bridges", "week", 20, "all_time", 40, (1, 1), (0, 10), 0),     # between two far apart tastes
 }
 
 
@@ -432,13 +434,13 @@ def lb_top_artists(rng_name: str, count: int = 100, offset: int = 0) -> list[dic
     return (data or {}).get("payload", {}).get("artists", [])
 
 
-def similar_artists(mbid: str) -> list[tuple[str, str, float]]:
-    """(mbid, name, similarity 0..1) for one artist, best first."""
+def similar_artists(mbid: str, limit: int = 40) -> list[tuple[str, str, float]]:
+    """(mbid, name, similarity 0..1) for one artist, best first (ListenBrainz gives up to 100)."""
     rows = [(a["artist_mbid"], a.get("name", ""), float(a.get("score") or 0))
             for a in cached(LB_SIMILAR, 30, artist_mbids=mbid, algorithm=LB_SIMILAR_ALGO) or []
             if a.get("artist_mbid") and a["artist_mbid"] != mbid]
     top = max((s for *_, s in rows), default=0) or 1
-    return [(m, n, s / top) for m, n, s in rows[:40]]
+    return [(m, n, s / top) for m, n, s in rows[:limit]]
 
 
 def top_recordings(mbid: str) -> list[dict]:
@@ -584,6 +586,12 @@ def playlist_comment(mix: Mix, tracks: list[dict]) -> str:
         return "New releases by artists you play. Made by Ainulindale."
     if mix.name == "deepcuts":
         return "Hits you have not heard, by artists you love. Made by Ainulindale."
+    if mix.name == "bridges":
+        ends = collections.Counter(" and ".join(sorted((w.split(" ← ")[0], w.split(" → ")[-1])))
+                                   for w in (t.get("_why", "") for t in tracks) if " ← " in w)
+        top = [e for e, _ in ends.most_common(3)]
+        more = f", and {len(ends) - len(top)} more" if len(ends) > len(top) else ""
+        return f"Made by Ainulindale: artists between {'; '.join(top)}{more}. Star the bridges you like."
     seeds = collections.Counter(t["_why"].split(" → ")[0] for t in tracks if t.get("_why"))
     top = [s for s, _ in seeds.most_common(4)]
     more = f" and {len(seeds) - len(top)} more" if len(seeds) > len(top) else ""
@@ -835,7 +843,72 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     return tracks
 
 
-BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts}  # every other mix is a discovery walk
+def build_bridges(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    """Artists that sit between two parts of your taste that never meet: similar to two of your artists
+    whose own neighbourhoods barely overlap (your anime soundtracks and your post-punk, say)."""
+    rng = rng or random.Random()
+    top = lb_top_artists(mix.seed_range)
+    liked, disliked, liked_names = taste()
+    label = {a["artist_mbid"]: a.get("artist_name", "") for a in top if a.get("artist_mbid")}
+    label.update({m: f"{liked_names.get(m) or label.get(m, '?')} {stars(w)}" for m, w in liked.items()})
+    seeds = [m for m in dict.fromkeys([*list(label)[:mix.seeds], *liked]) if m not in disliked]
+    near: dict[str, dict[str, float]] = {}
+    names: dict[str, str] = {}
+    for m in seeds:  # the full 100 neighbours: two far apart scenes share only a few
+        try:
+            sims = similar_artists(m, 100)
+        except HttpError as e:
+            log(f"discovery bridges: similar artists for {m} failed: {e}")
+            continue
+        near[m] = {sm: s for sm, _, s in sims}
+        names.update({sm: n for sm, n, _ in sims})
+    if len(near) < 2:
+        log("discovery bridges: needs at least two artists with ListenBrainz data")
+        return []
+
+    known_mbids, known_names = known_artists()
+    off_limits = known_mbids | recently_picked("artist", ARTIST_COOLDOWN_DAYS) | struck_out() | set(near)
+    best: dict[str, tuple[float, str, str]] = {}  # bridge -> (score, one side, other side)
+    for a, b in itertools.combinations(near, 2):
+        na, nb = near[a], near[b]
+        if b in na or a in nb:
+            continue  # neighbours already: nothing to bridge
+        shared = na.keys() & nb.keys()
+        gap = 1 - len(shared) / len(na.keys() | nb.keys())
+        if not shared or gap < 0.8:  # ponytail: 0.8 = fewer than ~1 in 9 neighbours shared, i.e. one scene
+            continue
+        for x in shared:
+            score = na[x] * nb[x] * gap
+            if score > best.get(x, (0.0,))[0] and x not in off_limits and name_key(names[x]) not in known_names:
+                best[x] = (score, a, b)
+    log(f"discovery bridges: {len(best)} artists between {len(near)} of yours")
+
+    played = recently_picked("recording")
+    tracks: list[dict] = []
+    pairs: set[frozenset] = set()
+    order = weighted_sample({x: v[0] for x, v in best.items()}, len(best), rng)
+    for i, x in enumerate(order + order):  # one bridge per pair of your artists first, then fill up
+        if len(tracks) >= mix.tracks:
+            break
+        _, a, b = best[x]
+        if (i < len(order) and frozenset((a, b)) in pairs) or any(t["_artist_mbid"] == x for t in tracks):
+            continue
+        try:
+            recs = [r for r in top_recordings(x) if r.get("recording_mbid") not in played][mix.rank[0]:mix.rank[1]]
+        except HttpError as e:
+            log(f"discovery bridges: skipping artist {x}: {e}")
+            continue
+        recs = [r for r in recs if r.get("artist_name") and r.get("recording_name")]
+        if recs:
+            r = rng.choice(recs)
+            pairs.add(frozenset((a, b)))
+            tracks.append({"title": r["recording_name"], "artist": r["artist_name"], "mainArtist": r["artist_name"],
+                           "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"], "_artist_mbid": x,
+                           "_why": f"{label.get(a) or '?'} ← {names[x]} → {label.get(b) or '?'}"})
+    return tracks
+
+
+BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts, "bridges": build_bridges}  # the rest walk
 
 
 def build(mix: Mix, rng: random.Random | None = None) -> list[dict]:

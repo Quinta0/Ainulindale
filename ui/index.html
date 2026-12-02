@@ -426,7 +426,16 @@ function previewBtn(key, out) {
   b.addEventListener('click', async () => {
     if (!out.hidden && out.dataset.done) { out.hidden = true; out.dataset.done = ''; return; }
     b.setAttribute('aria-busy', 'true'); out.hidden = false; out.textContent = 'Picking…';
-    try { out.textContent = (await api('/api/mix-preview', { method: 'POST', body: JSON.stringify({ mix: key }) })).output; out.dataset.done = '1'; }
+    try {
+      // runs in the background on the server (a cold cache takes minutes); poll until it is done
+      let r = await api('/api/mix-preview', { method: 'POST', body: JSON.stringify({ mix: key }) });
+      while (r.running) {
+        out.textContent = r.output;
+        await new Promise((ok) => setTimeout(ok, 3000));
+        r = await api(`/api/mix-preview?mix=${encodeURIComponent(key)}`);
+      }
+      out.textContent = r.output; out.dataset.done = '1';
+    }
     catch (e) { out.textContent = e.message; }
     finally { b.removeAttribute('aria-busy'); }
   });

@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -88,6 +89,28 @@ def playlist_tracks(pid: str) -> list:
     return [{"title": t.get("title", ""), "artist": t.get("artist", ""), "album": t.get("album", ""),
              "duration": t.get("duration", 0), "starred": bool(t.get("starred"))}
             for t in d.navidrome().playlist_entries(pid)]
+
+
+_previews: dict[str, subprocess.Popen] = {}
+_previews_lock = threading.Lock()
+
+
+def mix_preview(mix: str, start: bool) -> dict:
+    """Runs in the background: a cold cache means minutes of 1-call-a-second lookups, longer than a request."""
+    path = f"/tmp/ainulindale-preview-{mix}.txt"
+    with _previews_lock:
+        p = _previews.get(mix)
+        if start and (p is None or p.poll() is not None):
+            with open(path, "w") as f:
+                p = _previews[mix] = subprocess.Popen(["sh", "/run/ainulindale-py", "preview", mix], stdout=f,
+                                                      stderr=subprocess.STDOUT, start_new_session=True)
+    running = p is not None and p.poll() is None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            out = f.read().strip()
+    except OSError:
+        out = ""
+    return {"running": running, "output": out or ("Picking…" if running else "nothing to pick right now")}
 
 
 def log_tail(lines: int = 200) -> str:
@@ -178,6 +201,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, downloads())
             if url.path == "/api/playlists":
                 return self.send(200, playlists())
+            if url.path == "/api/mix-preview":
+                mix = q.get("mix", [""])[0]
+                if mix not in d.PRESETS:
+                    return self.send(400, {"error": "unknown mix"})
+                return self.send(200, mix_preview(mix, start=False))
             if url.path == "/api/playlist":
                 return self.send(200, playlist_tracks(q["id"][0]))
             if url.path == "/api/cover":  # proxied so the Navidrome login never reaches the browser
@@ -216,9 +244,7 @@ class Handler(BaseHTTPRequestHandler):
                 mix = str(self.body().get("mix", ""))
                 if mix not in d.PRESETS:
                     return self.send(400, {"error": f"unknown mix '{mix[:40]}'"})
-                r = subprocess.run(["sh", "/run/ainulindale-py", "preview", mix],
-                                   capture_output=True, text=True, timeout=180)
-                return self.send(200, {"output": (r.stdout + r.stderr).strip() or "nothing to pick right now"})
+                return self.send(202, mix_preview(mix, start=True))
             if self.path == "/api/search":
                 text = str(self.body().get("q", "")).strip()[:200]
                 if len(text) < 3:

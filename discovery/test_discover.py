@@ -72,17 +72,31 @@ def sized(name, n):  # the toy graph only has 3 artists per hop; a small mix doe
     return d.Mix(p.name, p.period, n, p.seed_range, p.seeds, p.hops, p.rank, p.albums)
 
 
-class Stars:  # you starred a song by X, an artist ListenBrainz has never seen you play
-    def starred(self): return [{"artistId": "nd-x"}]
-    def artists(self): return [{"id": "nd-x", "name": "nX", "musicBrainzId": "X"}]
+class Taste:  # starred X (never played on ListenBrainz), rated Y 4 and 4, Z 1, V a neutral 3
+    def all_songs(self):
+        return [{"artistId": "nd-x", "starred": "2026-12-01"}, {"artistId": "nd-y", "userRating": 4},
+                {"artistId": "nd-y", "userRating": 4}, {"artistId": "nd-z", "userRating": 1},
+                {"artistId": "nd-v", "userRating": 3}, {"artistId": "nd-x"}]
+
+    def artists(self):
+        return [{"id": f"nd-{m.lower()}", "name": f"n{m}", "musicBrainzId": m} for m in "XYZV"]
 
 
-GRAPH["X"] = ["Q"]
-d.navidrome = Stars
+GRAPH.update(X=["Q"], Z=["C"])
+d.navidrome = Taste
+assert d.taste() == ({"X": 1.0, "Y": 0.5}, {"Z": 1.0}), d.taste()
 assert "Q" in artists(d.build_mix(sized("daily", 4), random.Random(1)))  # stars steer the walk
 d.navidrome = lambda: None
-d.loved_artists.cache_clear()
+d.taste.cache_clear()
 d.known_artists.cache_clear()
+
+pool = {"C": {"score": 1.0}, "D": {"score": 1.0}, "Z": {"score": 1.0}}
+d.steer_away(pool, {"Z": 1.0})  # C is Z's closest match, D is not similar to Z at all
+assert "Z" not in pool and abs(pool["C"]["score"] - 0.2) < 1e-9 and pool["D"]["score"] == 1.0, pool
+
+st_jude = [{"title": t} for t in ["Cavorting", "Acrylic", "Cavorting", "No You Didn't", "No You Didn’t",
+                                   "Acrylic (acoustic)", "Kimberley"]]
+assert [t["title"] for t in d.unique_titles(st_jude)] == ["Cavorting", "Acrylic", "No You Didn't", "Kimberley"]
 
 # consensus: D is similar to both seeds, so it outranks C, which only A knows
 layer = next(d.walk({"A": 1, "B": 1}, 2, random.Random(1)))[1]
@@ -136,6 +150,44 @@ assert d.title_key("Closer (Remastered 2011)") == d.title_key("closer")
 assert d.tag_hit({"black metal"}, {"metal"}) and d.tag_hit({"post-metal"}, {"metal"})
 assert not d.tag_hit({"metalcore"}, {"metal"})
 assert d.name_key("The Sigur Rós") == d.name_key("sigur ros")
+
+# prune: of an expiring playlist, what you rated 4-5 moves to Keepers/, the rest is deleted
+d.DATA_DIR = tempfile.mkdtemp()
+d.KEEPERS_DIR = os.path.join(d.DATA_DIR, "Keepers")
+old_week = os.path.join(d.DATA_DIR, "Weekly-Exploration-2020-Week1")
+os.makedirs(old_week)
+for w in (2, 3):  # the two newer weeks that stay
+    os.makedirs(os.path.join(d.DATA_DIR, f"Weekly-Exploration-2020-Week{w}"))
+for name, size in (("loved.mp3", 10), ("meh.mp3", 20)):
+    with open(os.path.join(old_week, name), "wb") as f:
+        f.write(b"x" * size)
+
+
+class Library:
+    deleted: list = []
+
+    def playlists(self):
+        return [{"id": f"p{w}", "name": f"Weekly-Exploration-2020-Week{w}"} for w in (1, 2, 3)]
+
+    def playlist_entries(self, pid):
+        return [{"size": 10, "suffix": "mp3", "userRating": 5}, {"size": 20, "suffix": "mp3", "userRating": 2}] \
+            if pid == "p1" else []
+
+    def starred(self):
+        return []
+
+    def delete_playlist(self, pid):
+        self.deleted.append(pid)
+
+    def scan(self):
+        pass
+
+
+d.navidrome = Library
+d.prune()
+assert Library.deleted == ["p1"] and not os.path.exists(old_week), Library.deleted
+assert os.listdir(d.KEEPERS_DIR) == ["loved.mp3"]
+d.navidrome = lambda: None
 
 for mix in d.PRESETS.values():  # names Explo produces are the names retention recognises
     pid, name = mix.ids(dt.date(2026, 11, 27))

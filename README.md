@@ -64,7 +64,7 @@ tick
 Things worth knowing:
 
 - **ListenBrainz is tracked by playlist ID, not by calendar.** If ListenBrainz publishes late, or is down on Tuesday, the playlist is simply picked up on the first tick after it appears. If it never appears, last week's playlist is *not* re-imported under a new name. A playlist that keeps failing is attempted 3 times, then left alone.
-- **Discovery mixes** are built here, not by a service. Seeds are artists from your ListenBrainz stats, plus every artist you starred a song by in Navidrome (weighted like your most played); from them the mix walks through ListenBrainz's similar-artist graph, drops everyone you have listened to or have in Navidrome, and takes a track per new artist from ListenBrainz's popularity data. The slower the mix, the deeper it goes:
+- **Discovery mixes** are built here, not by a service. Seeds are artists from your ListenBrainz stats, plus the artists you star or rate highly in Navidrome or any Subsonic client (a star counts as 5; an artist's ratings are averaged and 3 is neutral). Artists you rate 1-2 are never seeds, and artists similar to them sink; from them the mix walks through ListenBrainz's similar-artist graph, drops everyone you have listened to or have in Navidrome, and takes a track per new artist from ListenBrainz's popularity data. The slower the mix, the deeper it goes:
 
   | `DISCOVERY_MIXES` | Every | Tracks | Seeds from | Distance from your artists | Tracks taken | Whole albums |
   |---|---|---|---|---|---|---|
@@ -88,7 +88,7 @@ Things worth knowing:
 
 With `KEEP_WEEKS=2` you always have the newest two playlists per source: two weeks of Weekly Exploration and of the weekly mix, two days of the daily mix, two months of the monthly one (and of `deepcuts`), two weeks of `fresh`. Star what you want to keep from them. On each tick, anything older goes: the Navidrome playlist and the matching folder under `music/explo/`.
 
-Before a folder is deleted, every file in it is checked against your **starred tracks and every playlist that is staying**. Matches are moved to `music/explo/Keepers/` instead of deleted, so starring a track is how you say "keep this one". Only folders the pipeline created (`Weekly-Exploration-*`, `Custom-Daily-*`, `Custom-Weekly-*`, `Custom-Monthly-*`) are ever touched.
+Before a folder is deleted, every file in it is checked against your **starred tracks and every playlist that is staying**. Tracks you rated 4 or 5 count too. Matches are moved to `music/explo/Keepers/` instead of deleted, so starring or rating a track is how you say "keep this one". Only folders the pipeline created (`Weekly-Exploration-*`, `Custom-Daily-*`, `Custom-Weekly-*`, `Custom-Monthly-*`) are ever touched.
 
 Preview it first:
 

@@ -486,17 +486,55 @@ def known_artists() -> tuple[set[str], set[str]]:
 
 
 @functools.cache
-def loved_artists() -> set[str]:
-    """MBIDs of artists whose songs you starred in Navidrome: the clearest 'more like this' there is."""
+def taste() -> tuple[dict[str, float], dict[str, float]]:
+    """(liked, disliked): artist MBIDs with a strength 0..1, from your stars and 1-5 ratings in Navidrome.
+    A star counts as 5; an artist's rated songs are averaged and 3 is neutral, so 5 -> liked 1.0,
+    4 -> liked 0.5, 2 -> disliked 0.5, 1 -> disliked 1.0."""
     nd = navidrome()
     if not nd:
-        return set()
+        return {}, {}
     try:
-        ids = {s.get("artistId") for s in nd.starred()}
-        return {a["musicBrainzId"] for a in nd.artists() if a.get("id") in ids and a.get("musicBrainzId")}
+        ratings: dict[str, list[int]] = {}
+        for song in nd.all_songs():
+            r = 5 if song.get("starred") else int(song.get("userRating") or 0)
+            if r and song.get("artistId"):
+                ratings.setdefault(song["artistId"], []).append(r)
+        mbids = {a["id"]: a["musicBrainzId"] for a in nd.artists() if a.get("musicBrainzId")}
     except HttpError as e:
-        log(f"discovery: could not read your starred songs ({e}); seeding from ListenBrainz only")
-        return set()
+        log(f"discovery: could not read your stars and ratings ({e}); seeding from ListenBrainz only")
+        return {}, {}
+    liked, disliked = {}, {}
+    for aid, rs in ratings.items():
+        avg = sum(rs) / len(rs)
+        if aid in mbids and avg != 3:
+            (liked if avg > 3 else disliked)[mbids[aid]] = abs(avg - 3) / 2
+    return liked, disliked
+
+
+def steer_away(pool: dict[str, dict], disliked: dict[str, float]) -> None:
+    """Artists similar to ones you rated low sink: a 1-star artist's closest neighbour keeps 20% of its score.
+    ponytail: one similar-artists call per disliked artist (cached), so only the 20 strongest dislikes count."""
+    for d, strength in sorted(disliked.items(), key=lambda kv: kv[1], reverse=True)[:20]:
+        pool.pop(d, None)
+        try:
+            sims = similar_artists(d)
+        except HttpError:
+            continue
+        for m, _, s in sims:
+            if m in pool:
+                pool[m] = dict(pool[m], score=pool[m]["score"] * (1 - 0.8 * strength * s))
+
+
+def unique_titles(tracks: list[dict]) -> list[dict]:
+    """A deluxe edition lists songs twice and adds '(acoustic)' takes: keep the first of each song."""
+    seen: set[str] = set()
+    out = []
+    for t in tracks:
+        k = title_key(t["title"])
+        if k not in seen:
+            seen.add(k)
+            out.append(t)
+    return out
 
 
 def recently_picked(kind: str, days: float | None = None) -> set[str]:
@@ -563,9 +601,15 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
+    liked, disliked = taste()
     heaviest = max(seeds.values())
-    for m in loved_artists():  # a starred artist pulls as hard as your most played one
-        seeds[m] = max(seeds.get(m, 0.0), heaviest)
+    for m, strength in liked.items():  # a 5-star (or starred) artist pulls as hard as your most played one
+        seeds[m] = max(seeds.get(m, 0.0), heaviest * strength)
+    for m in disliked:
+        seeds.pop(m, None)
+    if not seeds:
+        log("discovery: every artist you play is one you rated low")
+        return []
     seeds = {m: seeds[m] for m in weighted_sample(seeds, mix.seeds, rng)}
     log(f"discovery {mix.name}: walking {mix.hops[1]} hop(s) out from {len(seeds)} seed artists")
 
@@ -584,6 +628,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
         if len(pool) >= (mix.tracks + mix.albums) // 2 or hop >= hi + 2:
             break
         log(f"discovery {mix.name}: only {len(pool)} new artists within {hop} hop(s), walking further")
+    steer_away(pool, disliked)
     if AVOID_TAGS or PREFER_TAGS:  # tags cost one MusicBrainz call per artist, so only the likeliest 80
         checked = {}
         for m in sorted(pool, key=lambda m: pool[m]["score"], reverse=True)[:80]:
@@ -615,9 +660,10 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
             if albums < mix.albums and (g := top_album(m)):
                 artist = g.get("artist", {}).get("name") or pool[m]["name"]
                 album = g["release_group"].get("name", "")
-                got = [{"title": t.get("title", ""), "artist": artist, "mainArtist": artist, "release": album,
-                        "mbTrackId": t.get("recording", {}).get("id", ""), "_artist_mbid": m}
-                       for t in album_tracks(g["release_group"]["caa_release_mbid"])]
+                got = unique_titles([{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
+                                      "release": album, "mbTrackId": t.get("recording", {}).get("id", ""),
+                                      "_artist_mbid": m}
+                                     for t in album_tracks(g["release_group"]["caa_release_mbid"])])
                 fresh = not any(t["mbTrackId"] in played or track_key(artist, t["title"]) in keys for t in got)
                 if 3 <= len(got) <= 25 and fresh:  # an album, not a single or a box set, and not one you had
                     log(f"discovery {mix.name}: album {artist} - {album}")
@@ -663,10 +709,11 @@ def build_fresh(mix: Mix, rng: random.Random | None = None) -> list[dict]:
             continue
         artist = r.get("artist_credit_name", "")
         try:
-            got = [{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
-                    "release": r.get("release_name", ""), "mbTrackId": t.get("recording", {}).get("id", ""),
-                    "_artist_mbid": ""}  # an artist you know: no cooldown, no strikes
-                   for t in album_tracks(r["release_mbid"])]
+            got = unique_titles([{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
+                                  "release": r.get("release_name", ""),
+                                  "mbTrackId": t.get("recording", {}).get("id", ""),
+                                  "_artist_mbid": ""}  # an artist you know: no cooldown, no strikes
+                                 for t in album_tracks(r["release_mbid"])])
         except HttpError as e:
             log(f"discovery fresh: skipping {artist} - {r.get('release_name')}: {e}")
             continue
@@ -692,6 +739,10 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery: ListenBrainz has no artist statistics for you yet")
         return []
+    liked, disliked = taste()
+    heaviest = max(seeds.values())
+    seeds.update({m: max(seeds.get(m, 0.0), heaviest * w) for m, w in liked.items()})
+    seeds = {m: w for m, w in seeds.items() if m not in disliked}
     # ponytail: ListenBrainz only computes your top 1000 recordings; Navidrome covers what you own
     stats = cached(f"{LB_API}/stats/user/{urllib.parse.quote(LB_USER)}/recordings", 1,
                    range="all_time", count=1000)
@@ -831,6 +882,17 @@ class Navidrome:
         return self.call("search3", query=artist, songCount=500, artistCount=0, albumCount=0
                          ).get("searchResult3", {}).get("song", []) or []
 
+    def all_songs(self) -> list[dict]:
+        """The whole library (an empty search3 query lists every song), with userRating and starred."""
+        out, offset = [], 0
+        while True:
+            page = self.call("search3", query="", songCount=500, songOffset=offset, artistCount=0, albumCount=0
+                             ).get("searchResult3", {}).get("song", []) or []
+            out += page
+            if len(page) < 500:
+                return out
+            offset += 500
+
     def starred(self) -> list[dict]:
         return self.call("getStarred2").get("starred2", {}).get("song", []) or []
 
@@ -966,17 +1028,17 @@ def prune(dry: bool = False) -> None:
         sweep_empty_slskd_dirs(dry)
         return
 
-    # Anything starred, or sitting in a playlist that survives, must not be deleted.
+    # Anything starred, rated 4-5, or sitting in a playlist that survives, must not be deleted.
     # Navidrome hides real paths by default, so files are matched by exact byte size + extension.
     protected: set[tuple[int, str]] = set()
     if nd and PRUNE_FILES and KEEP_FAVOURITES and doomed_folders:
         try:
             doomed_ids = {p["id"] for p in doomed_playlists}
             songs = nd.starred()
-            with ThreadPoolExecutor(8) as pool:  # one call per surviving playlist; Navidrome is local
-                for entries in pool.map(nd.playlist_entries,
-                                        [p["id"] for p in all_playlists if p["id"] not in doomed_ids]):
-                    songs += entries
+            with ThreadPoolExecutor(8) as pool:  # one call per playlist; Navidrome is local
+                for p, entries in zip(all_playlists, pool.map(nd.playlist_entries, [p["id"] for p in all_playlists])):
+                    # all of a surviving playlist; of an expiring one, what you rated 4 or 5
+                    songs += [e for e in entries if p["id"] not in doomed_ids or int(e.get("userRating") or 0) >= 4]
             protected = {(int(s["size"]), str(s.get("suffix", "")).lower()) for s in songs if s.get("size")}
         except HttpError as e:
             log(f"prune: could not read favourites ({e}); keeping files this time to be safe")

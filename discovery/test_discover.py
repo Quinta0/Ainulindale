@@ -84,8 +84,10 @@ class Taste:  # starred X (never played on ListenBrainz), rated Y 4 and 4, Z 1, 
 
 GRAPH.update(X=["Q"], Z=["C"])
 d.navidrome = Taste
-assert d.taste() == ({"X": 1.0, "Y": 0.5}, {"Z": 1.0}), d.taste()
-assert "Q" in artists(d.build_mix(sized("daily", 4), random.Random(1)))  # stars steer the walk
+assert d.taste()[:2] == ({"X": 1.0, "Y": 0.5}, {"Z": 1.0}), d.taste()
+starred = d.build_mix(sized("daily", 4), random.Random(1))
+assert "Q" in artists(starred)  # stars steer the walk...
+assert {t["_why"] for t in starred if t["_artist_mbid"] == "Q"} == {"nX ★5 → nQ"}  # ...and say so
 d.navidrome = lambda: None
 d.taste.cache_clear()
 d.known_artists.cache_clear()
@@ -124,6 +126,14 @@ monthly = d.build_mix(d.PRESETS["monthly"], random.Random(1))
 assert artists(monthly) == {"F", "G", "H"}, artists(monthly)  # deep: hops 2-3
 assert sum(t["release"] == "F-lp" for t in monthly) == 5  # F came as a whole album
 assert all(int(t["title"].split("song")[1]) >= 3 for t in monthly if "song" in t["title"])  # and skips the hits
+
+# why: every pick carries the route the walk took to it, seed first
+assert {t["_why"] for t in daily} <= {"nA → nC", "nA → nD", "nB → nD", "nB → nE"}, {t["_why"] for t in daily}
+assert {t["_why"] for t in monthly if t["release"] == "F-lp"} == {"nA → nC → nF"}
+assert d.playlist_comment(d.PRESETS["monthly"], monthly).startswith("Made by Ainulindale from n")
+d.remember_why("Discovery-Monthly-2026-Month12", monthly)
+f_track = next(t["title"] for t in monthly if t["release"] == "F-lp")
+assert d.whys("Discovery-Monthly-2026-Month12")[d.title_key(f_track)] == "nA → nC → nF"
 
 d.remember_picks(daily)
 rested = d.build_mix(sized("daily", 3), random.Random(2))

@@ -19,6 +19,7 @@ Because every step checks state first, the tick can run as often as you like
 and after any restart without ever producing duplicates.
 
 Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly|fresh|deepcuts]
+                    | radio <navidrome song id> [... up to 5]
 """
 
 from __future__ import annotations
@@ -910,6 +911,104 @@ def build_bridges(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     return tracks
 
 
+RADIO_TRACKS = env_int("RADIO_TRACKS", 30)
+
+
+def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | None = None) -> list[dict]:
+    """A playlist around up to 5 Navidrome songs: the songs, one more by each of their artists, then one track
+    each by those artists' closest neighbours. Owned tracks stay in (Explo finds them); only the rest downloads.
+    ponytail: ListenBrainz similarity is per artist, so 'around a song' means around its artist."""
+    rng = rng or random.Random()
+    nd = navidrome()
+    tracks: list[dict] = []
+    keys: set[tuple[str, str]] = set()
+    seeds: dict[str, float] = {}
+    label: dict[str, str] = {}
+
+    def add(artist, title, release, mbid, why):
+        k = (name_key(artist), title_key(title))
+        if artist and title and k not in keys:
+            keys.add(k)
+            tracks.append({"title": title, "artist": artist, "mainArtist": artist, "release": release,
+                           "mbTrackId": mbid, "_artist_mbid": "", "_why": why})
+            return True
+        return False
+
+    for s in songs:
+        add(s.get("artist", ""), s.get("title", ""), s.get("album", ""), s.get("musicBrainzId", ""), "your pick")
+        try:
+            m = nd.call("getArtist", id=s["artistId"]).get("artist", {}).get("musicBrainzId") if nd else None
+        except (HttpError, KeyError):
+            m = None
+        if m:
+            seeds[m], label[m] = 1.0, s.get("artist", "")
+        else:
+            log(f"radio: Navidrome has no MusicBrainz id for {s.get('artist')}; tag your files to walk from them")
+    if not seeds:
+        return tracks
+
+    _, layer = next(walk(seeds, len(seeds), rng), (1, {}))
+    pool = dict(sorted(layer.items(), key=lambda kv: kv[1]["score"], reverse=True)[:3 * n])  # the closest only
+    steer_away(pool, taste()[1])
+    label.update({m: c["name"] for m, c in pool.items()})
+    order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
+    for m in [*seeds, *order]:
+        if len(tracks) >= n:
+            break
+        try:
+            recs = top_recordings(m)[:10]
+        except HttpError as e:
+            log(f"radio: skipping artist {m}: {e}")
+            continue
+        rng.shuffle(recs)
+        why = f"more from {label[m]}" if m in seeds else " → ".join(label.get(x) or "?" for x in pool[m]["path"])
+        for r in recs:  # one track per artist
+            if add(r.get("artist_name", ""), r.get("recording_name", ""), r.get("release_name", ""),
+                   r.get("recording_mbid", ""), why):
+                break
+    return tracks
+
+
+def radio_name(songs: list[dict]) -> str:
+    return f"Radio: {songs[0].get('title', '?')}" + (f" + {len(songs) - 1}" if len(songs) > 1 else "")
+
+
+def make_radio(ids: list[str]) -> int:
+    """`radio <song id>...`: build the playlist, hand it to Explo, which downloads what Navidrome lacks."""
+    nd = navidrome()
+    if not nd:
+        log("radio: needs NAVIDROME_URL and NAVIDROME_USERNAME")
+        return 2
+    songs = [nd.call("getSong", id=i).get("song", {}) for i in ids[:5]]
+    name = radio_name(songs)
+    tracks = build_radio(songs)
+    log(f"radio: {name}, {len(tracks)} tracks")
+    for t in tracks:
+        print(f"  {t['artist']} - {t['title']}    ({t['_why']})", flush=True)
+    if not slskd_ready():
+        return 75
+    pid = f"custom-radio-{int(time.time())}"  # digits only: Explo title-cases it into the folder name
+    register_custom_playlist(pid, name, tracks)
+    try:
+        rc = run_explo(f"--playlist={pid}")  # replaces an earlier radio of the same name
+    finally:
+        unregister_custom_playlist(pid)
+    if rc != 0:
+        log(f"radio: Explo exited with code {rc}")
+        return rc
+    db().execute("DELETE FROM why WHERE playlist = ?", (name,))
+    remember_why(name, tracks)
+    try:
+        for p in nd.playlists():
+            if p["name"] == name:
+                nd.call("updatePlaylist", playlistId=p["id"], comment=f"Made by Ainulindale around "
+                        f"{', '.join(s.get('title', '?') for s in songs)}.")
+    except HttpError as e:
+        log(f"radio: could not set the playlist comment ({e})")
+    log(f"radio: {name} is in Navidrome")
+    return 0
+
+
 BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts, "bridges": build_bridges}  # the rest walk
 
 
@@ -1346,20 +1445,22 @@ def main() -> int:
                 print(f"    why: {t['_why']}")
             last = t.get("_why")
         return 0
-    if cmd not in ("run", "prune"):
+    if cmd not in ("run", "prune", "radio"):
         print(__doc__)
         return 2
 
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(LOCK_FILE, "w") as lock:
+    with open(LOCK_FILE, "w") as lock:  # one Explo at a time: a radio waits for no tick, it says so
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            log("another run is still in progress, skipping")
-            return 0
+            log("another run is still in progress, " + ("try again when it is done" if cmd == "radio" else "skipping"))
+            return 75 if cmd == "radio" else 0
         if cmd == "prune":
             prune(dry="--dry-run" in sys.argv)
             return 0
+        if cmd == "radio":
+            return make_radio(sys.argv[2:])
         return tick()
 
 

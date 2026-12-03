@@ -49,6 +49,7 @@
 
   <Config Name="Keep favourites" Target="KEEP_FAVOURITES" Default="true" Mode="" Description="Starred tracks move to Keepers/ instead of being pruned" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
   <Config Name="Artist cooldown (days)" Target="DISCOVERY_ARTIST_COOLDOWN_DAYS" Default="90" Mode="" Description="An artist picked by a mix is not picked again for this many days" Type="Variable" Display="advanced" Required="false" Mask="false">90</Config>
+  <Config Name="Song radio length" Target="RADIO_TRACKS" Default="30" Mode="" Description="Tracks in a song radio made from the web UI's Radio tab" Type="Variable" Display="advanced" Required="false" Mask="false">30</Config>
   <Config Name="PUID" Target="PUID" Default="99" Mode="" Description="slskd and Explo run as this user" Type="Variable" Display="advanced" Required="false" Mask="false">99</Config>
   <Config Name="PGID" Target="PGID" Default="100" Mode="" Description="" Type="Variable" Display="advanced" Required="false" Mask="false">100</Config>
   <Config Name="Explo web UI" Target="EXPLO_WEB_UI" Default="false" Mode="" Description="Viewing only; set a login below when on" Type="Variable" Display="advanced" Required="false" Mask="false">false</Config>

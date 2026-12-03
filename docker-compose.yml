@@ -43,6 +43,7 @@ services:
       DISCOVERY_MIXES: ${DISCOVERY_MIXES:-weekly} # daily, weekly, monthly, fresh, deepcuts, bridges; ":N" sets the track count
       DISCOVERY_AVOID_TAGS: ${DISCOVERY_AVOID_TAGS:-}
       DISCOVERY_PREFER_TAGS: ${DISCOVERY_PREFER_TAGS:-}
+      RADIO_TRACKS: ${RADIO_TRACKS:-30} # length of a song radio (web UI, Radio tab)
 
       # --- retention ------------------------------------------------------------
       KEEP_WEEKS: ${KEEP_WEEKS:-2}

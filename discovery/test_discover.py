@@ -14,9 +14,18 @@ import discover as d  # noqa: E402
 GRAPH = {"A": ["C", "D", "K"], "B": ["D", "E"], "C": ["F"], "D": ["G"], "E": ["H"], "K": ["A"]}
 ALBUM_OF = {"F"}
 # song radio: s1 is heard next to three nX songs, one nY song and itself; s2 next to one nZ song
+# echoes: you played e-a twice and e-b once last week. e1 (new artist E1) is like both; e2 (E2) only like e-a;
+# e3's artist name is known (nK); e4 is by K under another name, caught by MBID; e5 has no artist on ListenBrainz
+ECHO_STATS = [{"recording_mbid": "e-a", "track_name": "Ea", "artist_name": "nA", "listen_count": 4},
+              {"recording_mbid": "e-b", "track_name": "Eb", "artist_name": "nB", "listen_count": 1}]
+ARTIST_OF = {"e1": "E1", "e2": "E2", "e3": "K", "e4": "K", "e2b": "E2"}
 SIMILAR_SONGS = {"s1": [{"recording_mbid": m, "recording_name": t, "artist_credit_name": a, "score": 9}
                         for m, t, a in [("s1", "A-song0", "nA"), ("x1", "x1", "nX"), ("x2", "x2", "nX"),
                                         ("x3", "x3", "nX"), ("y1", "y1", "nY")]],
+                 "e-a": [{"recording_mbid": m, "recording_name": m, "artist_credit_name": a, "score": 9}
+                         for m, a in [("e1", "ne1"), ("e2", "ne2"), ("e2b", "ne2"), ("e3", "nK"), ("e4", "kay"),
+                                      ("e5", "ne5")]],
+                 "e-b": [{"recording_mbid": "e1", "recording_name": "e1", "artist_credit_name": "ne1", "score": 9}],
                  "s2": [{"recording_mbid": "z1", "recording_name": "z1", "artist_credit_name": "nZ", "score": 9}]}
 
 
@@ -43,6 +52,11 @@ class FakeNavidrome:
 def fake_cached(url, ttl, **p):
     if url.endswith("/fresh_releases"):
         return {"payload": {"releases": RELEASES}}
+    if url.endswith("/recordings") and p["range"] == "week":
+        return {"payload": {"recordings": ECHO_STATS}}
+    if url.endswith("/metadata/recording/"):
+        return {m: {"artist": {"artists": [{"artist_mbid": ARTIST_OF[m]}]}} for m in p["recording_mbids"].split(",")
+                if m in ARTIST_OF}
     if url.endswith("/recordings"):
         return {"payload": {"recordings": [{"artist_name": a, "track_name": t} for a, t in HEARD]}}
     if "/stats/user/" in url:
@@ -257,6 +271,15 @@ assert radio[2]["_why"] in ("plays like A-song0", "plays like Other") and radio[
 assert radio[6]["_why"] == "more from nA" and len(radio) == 7, radio
 d.navidrome = lambda: None
 d.taste.cache_clear()
+
+# echoes: songs by artists new to you, one per artist, saying which of your songs they play like
+echoes = d.build(sized("echoes", 5), random.Random(1))
+assert sorted(t["mbTrackId"] for t in echoes) in (["e1", "e2"], ["e1", "e2b"]), echoes
+assert {t["_artist_mbid"] for t in echoes} == {"E1", "E2"}
+assert next(t["_why"] for t in echoes if t["mbTrackId"] == "e1") in ("plays like Ea (nA)", "plays like Eb (nB)")
+assert d.playlist_comment(d.PRESETS["echoes"], echoes).startswith("Made by Ainulindale: songs that play like ")
+cands = [d.build(sized("echoes", 1), random.Random(i))[0]["mbTrackId"] for i in range(200)]
+assert cands.count("e1") > cands.count("e2"), cands  # e1 is like two of yours, e2 like one
 
 for mix in d.PRESETS.values():  # names Explo produces are the names retention recognises
     pid, name = mix.ids(dt.date(2026, 11, 27))

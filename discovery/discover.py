@@ -18,7 +18,7 @@ binary instead of Explo's built-in cron. One idempotent "tick" does this:
 Because every step checks state first, the tick can run as often as you like
 and after any restart without ever producing duplicates.
 
-Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly|fresh|deepcuts]
+Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly|fresh|deepcuts|bridges|echoes]
                     | radio <navidrome song id> [... up to 5]
 """
 
@@ -104,7 +104,7 @@ KEEP_FAVOURITES = env_bool("KEEP_FAVOURITES", True)
 PRUNE_LEGACY_JAMS = env_bool("PRUNE_LEGACY_JAMS", False)
 EXPLO_TIMEOUT_MIN = env_int("EXPLO_TIMEOUT_MINUTES", 480)
 
-USER_AGENT = "Ainulindale/2.3 ( https://github.com/Quinta0/Ainulindale )"  # the format LB and MB ask for
+USER_AGENT = "Ainulindale/2.4 ( https://github.com/Quinta0/Ainulindale )"  # the format LB and MB ask for
 AUDIO_EXT = {".flac", ".wav", ".mp3", ".m4a", ".ogg", ".opus", ".aac", ".wma", ".aiff", ".ape"}
 
 
@@ -332,6 +332,7 @@ PRESETS = {
     "fresh": Mix("fresh", "week", 40, "all_time", 0, (0, 0), (0, 0), 0),           # new releases, whole
     "deepcuts": Mix("deepcuts", "month", 25, "all_time", 35, (0, 0), (0, 30), 0),  # unheard, by artists you play
     "bridges": Mix("bridges", "week", 20, "all_time", 40, (1, 1), (0, 10), 0),     # between two far apart tastes
+    "echoes": Mix("echoes", "week", 25, "week", 20, (0, 0), (0, 0), 0),            # songs like your songs
 }
 
 
@@ -451,6 +452,17 @@ def similar_recordings(mbid: str) -> list[dict]:
     few listens, and for a recording MBID that is not the one ListenBrainz files the song under."""
     return [r for r in cached(LB_SIMILAR_REC, 30, recording_mbids=mbid, algorithm=LB_SIMILAR_REC_ALGO) or []
             if r.get("recording_mbid") and r["recording_mbid"] != mbid]
+
+
+def recording_artists(mbids: list[str]) -> dict[str, list[str]]:
+    """Recording MBID -> its artists' MBIDs (similar-recordings leaves them out), 50 per ListenBrainz call."""
+    out: dict[str, list[str]] = {}
+    for i in range(0, len(mbids), 50):
+        data = cached(f"{LB_API}/metadata/recording/", 365, recording_mbids=",".join(sorted(mbids[i:i + 50])),
+                      inc="artist") or {}
+        out.update({m: [a["artist_mbid"] for a in (v.get("artist") or {}).get("artists", []) if a.get("artist_mbid")]
+                    for m, v in data.items()})
+    return out
 
 
 def top_recordings(mbid: str) -> list[dict]:
@@ -602,6 +614,11 @@ def playlist_comment(mix: Mix, tracks: list[dict]) -> str:
         top = [e for e, _ in ends.most_common(3)]
         more = f", and {len(ends) - len(top)} more" if len(ends) > len(top) else ""
         return f"Made by Ainulindale: artists between {'; '.join(top)}{more}. Star the bridges you like."
+    if mix.name == "echoes":
+        like = collections.Counter(t["_why"].removeprefix("plays like ") for t in tracks if t.get("_why"))
+        top = [s for s, _ in like.most_common(3)]
+        more = f", and {len(like) - len(top)} more of yours" if len(like) > len(top) else ""
+        return f"Made by Ainulindale: songs that play like {'; '.join(top)}{more}. Star the ones you like."
     seeds = collections.Counter(t["_why"].split(" → ")[0] for t in tracks if t.get("_why"))
     top = [s for s, _ in seeds.most_common(4)]
     more = f" and {len(seeds) - len(top)} more" if len(seeds) > len(top) else ""
@@ -1043,7 +1060,82 @@ def make_radio(ids: list[str]) -> int:
     return 0
 
 
-BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts, "bridges": build_bridges}  # the rest walk
+def build_echoes(mix: Mix, rng: random.Random | None = None) -> list[dict]:
+    """Songs by artists new to you that ListenBrainz hears in the same sessions as songs you play (last week,
+    else last month) or rated 4-5. A song similar to several of yours ranks above one close to just one."""
+    rng = rng or random.Random()
+    seeds: dict[str, tuple[float, str]] = {}  # recording MBID -> (pull, how the why names it)
+    for rng_name in dict.fromkeys((mix.seed_range, "month")):
+        stats = cached(f"{LB_API}/stats/user/{urllib.parse.quote(LB_USER)}/recordings", 1, range=rng_name, count=100)
+        for r in (stats or {}).get("payload", {}).get("recordings", []):
+            if r.get("recording_mbid"):
+                seeds[r["recording_mbid"]] = (math.sqrt(r.get("listen_count") or 1),
+                                              f"{r.get('track_name')} ({r.get('artist_name')})")
+        if seeds:
+            break
+    heaviest = max((w for w, _ in seeds.values()), default=1.0)
+    nd = navidrome()
+    if nd:  # ponytail: a second library scan after taste()'s; Navidrome is local
+        try:
+            for s in nd.all_songs():
+                r = 5 if s.get("starred") else int(s.get("userRating") or 0)
+                if r >= 4 and s.get("musicBrainzId"):  # tag ids: ListenBrainz may file the song under another
+                    seeds[s["musicBrainzId"]] = (heaviest * (r - 3) / 2, f"{s.get('title')} ({s.get('artist')}) ★{r}")
+        except HttpError as e:
+            log(f"discovery echoes: could not read your stars and ratings ({e})")
+    if not seeds:
+        log("discovery echoes: ListenBrainz has no song statistics for you yet")
+        return []
+    picked = weighted_sample({m: w for m, (w, _) in seeds.items()}, mix.seeds, rng)
+
+    _, known_names = known_artists()
+    played = recently_picked("recording")
+    cands: dict[str, dict] = {}
+    for m in picked:
+        try:
+            sims = similar_recordings(m)[:50]
+        except HttpError as e:
+            log(f"discovery echoes: similar songs for {seeds[m][1]} failed: {e}")
+            continue
+        top = max((r.get("score") or 0 for r in sims), default=0) or 1
+        for r in sims:
+            if r["recording_mbid"] in played or name_key(r.get("artist_credit_name", "")) in known_names:
+                continue
+            c = cands.setdefault(r["recording_mbid"], {"rec": r, "score": 0.0, "best": 0.0, "root": m})
+            pull = seeds[m][0] / heaviest * (r.get("score") or 0) / top
+            c["score"] += pull  # summed, like the artist walk: consensus wins
+            if pull > c["best"]:
+                c["best"], c["root"] = pull, m
+    # names catch most artists you know; the MBIDs (and cooldown, strikes, dislikes) need one more lookup
+    likeliest = sorted(cands, key=lambda m: cands[m]["score"], reverse=True)[:6 * mix.tracks]
+    artists = recording_artists(likeliest)
+    known_mbids, _ = known_artists()
+    off = known_mbids | recently_picked("artist", ARTIST_COOLDOWN_DAYS) | struck_out() | set(taste()[1])
+    pool = {m: cands[m] for m in likeliest if artists.get(m) and not off & set(artists[m])}
+    log(f"discovery echoes: {len(pool)} songs by new artists, from {len(picked)} of yours")
+
+    tracks: list[dict] = []
+    given: set[str] = set()
+    cap = max(2, math.ceil(2 * mix.tracks / len(picked)))  # no one song of yours owns the mix
+    per_root: collections.Counter = collections.Counter()
+    order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
+    for i, m in enumerate(order + order):
+        if len(tracks) >= mix.tracks:
+            break
+        c, artist = pool[m], artists[m][0]
+        if artist in given or (i < len(order) and per_root[c["root"]] >= cap):
+            continue  # one song per new artist, as in every mix
+        r = c["rec"]
+        given.add(artist)
+        per_root[c["root"]] += 1
+        tracks.append({"title": r.get("recording_name", ""), "artist": r.get("artist_credit_name", ""),
+                       "mainArtist": r.get("artist_credit_name", ""), "release": r.get("release_name", ""),
+                       "mbTrackId": m, "_artist_mbid": artist, "_why": f"plays like {seeds[c['root']][1]}"})
+    return tracks
+
+
+BUILDERS = {"fresh": build_fresh, "deepcuts": build_deepcuts, "bridges": build_bridges,
+            "echoes": build_echoes}  # the rest walk
 
 
 def build(mix: Mix, rng: random.Random | None = None) -> list[dict]:

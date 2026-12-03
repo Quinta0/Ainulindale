@@ -13,6 +13,11 @@ import discover as d  # noqa: E402
 # seeds A, B; K is already known. hop 1: C D E, hop 2: F G H
 GRAPH = {"A": ["C", "D", "K"], "B": ["D", "E"], "C": ["F"], "D": ["G"], "E": ["H"], "K": ["A"]}
 ALBUM_OF = {"F"}
+# song radio: s1 is heard next to three nX songs, one nY song and itself; s2 next to one nZ song
+SIMILAR_SONGS = {"s1": [{"recording_mbid": m, "recording_name": t, "artist_credit_name": a, "score": 9}
+                        for m, t, a in [("s1", "A-song0", "nA"), ("x1", "x1", "nX"), ("x2", "x2", "nX"),
+                                        ("x3", "x3", "nX"), ("y1", "y1", "nY")]],
+                 "s2": [{"recording_mbid": "z1", "recording_name": "z1", "artist_credit_name": "nZ", "score": 9}]}
 
 
 HEARD = [("nA", f"A-song{i}") for i in range(30) if i not in (1, 2)] + [("nB", f"B-song{i}") for i in range(30) if i != 5]
@@ -44,6 +49,8 @@ def fake_cached(url, ttl, **p):
         names = ["A", "B"] if p["range"] != "all_time" else ["A", "B", "K"]
         return {"payload": {"artists": [{"artist_mbid": n, "artist_name": f"n{n}", "listen_count": 10}
                                         for n in names] if p.get("offset", 0) == 0 else []}}
+    if url == d.LB_SIMILAR_REC:
+        return SIMILAR_SONGS.get(p["recording_mbids"], [])
     if url == d.LB_SIMILAR:
         return [{"artist_mbid": m, "name": f"n{m}", "score": 100 - i} for i, m in enumerate(GRAPH.get(p["artist_mbids"], []))]
     m = url.rstrip("/").rsplit("/", 1)[-1]
@@ -239,6 +246,15 @@ assert radio[2]["artist"] == "nA" and radio[2]["title"] != "A-song0"
 assert {t["artist"] for t in radio[3:]} == {"nC", "nD", "nK"} and len(radio) == 6, radio
 assert {t["_why"] for t in radio[3:]} == {"nA → nC", "nA → nD", "nA → nK"}
 assert d.radio_name(picked) == "Radio: A-song0 + 1"
+
+# with recording ids: similar songs first, taking turns between your songs, at most 2 per artist (one of
+# x1-x3 is left out); the one slot left is filled the artist way
+picked = [{"title": "A-song0", "artist": "nA", "artistId": "nd-a", "musicBrainzId": "s1"},
+          {"title": "Other", "artist": "nobody", "artistId": "nd-none", "musicBrainzId": "s2"}]
+radio = d.build_radio(picked, 7, random.Random(1))
+assert sorted(t["artist"] for t in radio[2:6]) == ["nX", "nX", "nY", "nZ"], radio
+assert radio[2]["_why"] in ("plays like A-song0", "plays like Other") and radio[3]["_why"] != radio[2]["_why"]
+assert radio[6]["_why"] == "more from nA" and len(radio) == 7, radio
 d.navidrome = lambda: None
 d.taste.cache_clear()
 

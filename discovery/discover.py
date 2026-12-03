@@ -298,6 +298,8 @@ LB_API = "https://api.listenbrainz.org/1"
 LB_SIMILAR = "https://labs.api.listenbrainz.org/similar-artists/json"
 LB_SIMILAR_ALGO = "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
 MB_API = "https://musicbrainz.org/ws/2"
+LB_SIMILAR_REC = "https://labs.api.listenbrainz.org/similar-recordings/json"
+LB_SIMILAR_REC_ALGO = "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30"
 
 
 class Mix:
@@ -442,6 +444,13 @@ def similar_artists(mbid: str, limit: int = 40) -> list[tuple[str, str, float]]:
             if a.get("artist_mbid") and a["artist_mbid"] != mbid]
     top = max((s for *_, s in rows), default=0) or 1
     return [(m, n, s / top) for m, n, s in rows[:limit]]
+
+
+def similar_recordings(mbid: str) -> list[dict]:
+    """Songs played in the same listening sessions as this one, best first (up to 100). Empty for songs with
+    few listens, and for a recording MBID that is not the one ListenBrainz files the song under."""
+    return [r for r in cached(LB_SIMILAR_REC, 30, recording_mbids=mbid, algorithm=LB_SIMILAR_REC_ALGO) or []
+            if r.get("recording_mbid") and r["recording_mbid"] != mbid]
 
 
 def top_recordings(mbid: str) -> list[dict]:
@@ -915,9 +924,10 @@ RADIO_TRACKS = env_int("RADIO_TRACKS", 30)
 
 
 def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | None = None) -> list[dict]:
-    """A playlist around up to 5 Navidrome songs: the songs, one more by each of their artists, then one track
-    each by those artists' closest neighbours. Owned tracks stay in (Explo finds them); only the rest downloads.
-    ponytail: ListenBrainz similarity is per artist, so 'around a song' means around its artist."""
+    """A playlist around up to 5 Navidrome songs: the songs, then songs ListenBrainz hears in the same sessions
+    as them, at most 2 per artist. Whatever that leaves short is filled the artist way: one more by each of
+    their artists, then a track each by those artists' closest neighbours.
+    Owned tracks stay in (Explo finds them); only the rest downloads."""
     rng = rng or random.Random()
     nd = navidrome()
     tracks: list[dict] = []
@@ -944,7 +954,31 @@ def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | N
             seeds[m], label[m] = 1.0, s.get("artist", "")
         else:
             log(f"radio: Navidrome has no MusicBrainz id for {s.get('artist')}; tag your files to walk from them")
-    if not seeds:
+
+    rows = []  # per song, its similar songs drawn by score, so a remake is not the same list
+    for s in songs:
+        if not s.get("musicBrainzId"):
+            log(f"radio: {s.get('title')} has no MusicBrainz recording id; filling from its artist instead")
+            continue
+        try:
+            recs = similar_recordings(s["musicBrainzId"])
+        except HttpError as e:
+            log(f"radio: similar songs for {s.get('title')} failed: {e}")
+            continue
+        if not recs:
+            log(f"radio: ListenBrainz knows no songs like {s.get('title')} (few listens, or the file is tagged "
+                "with another release's recording id); filling from its artist instead")
+        order = weighted_sample({i: r.get("score") or 1 for i, r in enumerate(recs)}, len(recs), rng)
+        rows.append([(recs[i], f"plays like {s.get('title')}") for i in order])
+    per_artist: collections.Counter = collections.Counter()
+    for r, why in (x for turn in itertools.zip_longest(*rows) for x in turn if x):  # the songs take turns
+        if len(tracks) >= n:
+            break
+        artist = r.get("artist_credit_name", "")
+        if per_artist[name_key(artist)] < 2 and add(artist, r.get("recording_name", ""), r.get("release_name", ""),
+                                                    r["recording_mbid"], why):
+            per_artist[name_key(artist)] += 1
+    if not seeds or len(tracks) >= n:
         return tracks
 
     _, layer = next(walk(seeds, len(seeds), rng), (1, {}))

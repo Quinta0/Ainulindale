@@ -502,7 +502,7 @@ function card(p, navidrome) {
         el('span', {}, t.title, t.starred ? el('span', { className: 'star', title: 'Starred: kept when this playlist is pruned', textContent: ' ★' }) : '',
           t.rating ? el('span', { className: 'star', title: `Rated ${t.rating} of 5${t.rating >= 4 ? ": kept when this playlist is pruned" : ""}`, textContent: ` ${'★'.repeat(t.rating)}` }) : '',
           el('span', { className: 'sub', textContent: [t.artist, t.album].filter(Boolean).join(' · ') }),
-          t.why ? el('span', { className: 'sub why', title: 'How Ainulindale found this track', textContent: `via ${t.why}` }) : ''),
+          t.why ? el('span', { className: 'sub why', title: 'How Ainulindale found this track', textContent: t.why.includes('→') ? `via ${t.why}` : t.why }) : ''),
         el('span', { className: 'dur', textContent: mmss(t.duration) }))));
     } catch (e) { list.replaceChildren(el('li', { className: 'warn', textContent: e.message })); }
   });

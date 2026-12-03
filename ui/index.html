@@ -186,6 +186,7 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
   <nav class="tabs" aria-label="Views">
     <a href="#console" id="tab-console">Console</a>
     <a href="#playlists" id="tab-playlists">Playlists</a>
+    <a href="#radio" id="tab-radio">Radio</a>
     <span class="tabs__line" id="tab-line" aria-hidden="true"></span>
   </nav>
   <dl class="status">
@@ -244,6 +245,36 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
     <p>Everything discovery has put in Navidrome, newest first. Star a track to keep it past pruning.</p>
   </div>
   <div class="shelf" id="shelf"><p class="empty" aria-live="polite">Loading…</p></div>
+</div>
+
+<div class="page" id="view-radio" hidden>
+  <div class="page__head">
+    <h1>Song radio</h1>
+    <p>Pick up to five songs from your library. Ainulindale builds a playlist around them from their artists and the artists closest to them, keeps what you own and downloads the rest. Radios are never pruned.</p>
+  </div>
+  <div class="grid">
+    <section class="card" aria-labelledby="h-lib">
+      <h2 id="h-lib">Your library</h2>
+      <form class="search" id="lib-form">
+        <input id="lib-q" type="search" aria-label="Song, artist or album in Navidrome" placeholder="Song, artist or album" autocomplete="off" required>
+        <button class="btn btn--primary" type="submit" id="lib-btn">Search</button>
+      </form>
+      <p class="status-line" id="lib-status" aria-live="polite">Searches Navidrome.</p>
+      <div class="scroll"><ul class="list results" id="lib-results"></ul></div>
+    </section>
+    <div class="col">
+      <section class="card" aria-labelledby="h-seeds">
+        <h2 id="h-seeds">Around these songs</h2>
+        <ul class="list results" id="seeds"></ul>
+        <div class="actions"><button class="btn btn--primary" type="button" id="radio-go" disabled>Make the playlist</button></div>
+        <pre class="well mono" id="radio-out" hidden></pre>
+      </section>
+    </div>
+    <section class="span" aria-labelledby="h-radios">
+      <h2 id="h-radios">Your radios</h2>
+      <div class="cards" id="radios" style="margin-top: var(--space-5)"></div>
+    </section>
+  </div>
 </div>
 
 <script>
@@ -478,20 +509,85 @@ function card(p, navidrome) {
   return el('article', { className: 'card pl' }, details);
 }
 
+/* radio tab */
+let seeds = [];
+const songLine = (s, btn) => el('li', {}, el('span', { className: 'name', textContent: s.title }), el('span', { className: 'acts' }, btn),
+  el('span', { className: 'meta', textContent: [s.artist, s.album, mmss(s.duration)].filter(Boolean).join(' · ') }));
+function drawSeeds() {
+  $('seeds').replaceChildren(...(seeds.length ? seeds.map((s) => {
+    const b = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Remove' });
+    b.addEventListener('click', () => { seeds = seeds.filter((x) => x.id !== s.id); drawSeeds(); });
+    return songLine(s, b);
+  }) : [el('li', { className: 'empty', textContent: 'Add one to five songs from the search.' })]));
+  $('radio-go').disabled = !seeds.length || $('radio-go').hasAttribute('aria-busy');
+  document.querySelectorAll('#lib-results [data-id]').forEach((b) => { b.disabled = seeds.length >= 5 || seeds.some((s) => s.id === b.dataset.id); });
+}
+$('lib-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const line = $('lib-status');
+  $('lib-btn').setAttribute('aria-busy', 'true'); line.className = 'status-line'; line.textContent = 'Searching…';
+  try {
+    const songs = await api(`/api/library?q=${encodeURIComponent($('lib-q').value.trim())}`);
+    line.textContent = songs.length ? `${songs.length} songs` : 'Nothing in your library matches.';
+    $('lib-results').replaceChildren(...songs.map((s) => {
+      const b = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Add' });
+      b.dataset.id = s.id;
+      b.addEventListener('click', () => { if (seeds.length < 5) { seeds.push(s); drawSeeds(); } });
+      return songLine(s, b);
+    }));
+    drawSeeds();
+  } catch (e) { line.className = 'status-line warn'; line.textContent = e.message; }
+  finally { $('lib-btn').removeAttribute('aria-busy'); }
+});
+async function follow(r) { // a radio runs in the background on the server: downloads take minutes
+  const out = $('radio-out'), go = $('radio-go');
+  out.hidden = false; go.setAttribute('aria-busy', 'true'); go.disabled = true;
+  try {
+    while (r.running) {
+      out.textContent = r.output; out.scrollTop = out.scrollHeight;
+      await new Promise((ok) => setTimeout(ok, 3000));
+      r = await api('/api/radio');
+    }
+    out.textContent = r.output; out.scrollTop = out.scrollHeight;
+    radios();
+  } catch (e) { out.textContent = e.message; }
+  finally { go.removeAttribute('aria-busy'); drawSeeds(); }
+}
+$('radio-go').addEventListener('click', async () => {
+  try { await follow(await api('/api/radio', { method: 'POST', body: JSON.stringify({ ids: seeds.map((s) => s.id) }) })); }
+  catch (e) { $('radio-out').hidden = false; $('radio-out').textContent = e.message; }
+});
+async function radios() {
+  try {
+    const { navidrome, radios: list } = await api('/api/playlists');
+    $('radios').replaceChildren(...(list.length ? list.map((p) => card({ ...p, when: p.name.slice(7) }, navidrome))
+      : [el('p', { className: 'empty', textContent: 'None yet.' })]));
+  } catch (e) { $('radios').replaceChildren(el('p', { className: 'warn', textContent: `Navidrome didn't answer: ${e.message}` })); }
+}
+async function radioTab() {
+  drawSeeds(); radios();
+  if ($('radio-go').hasAttribute('aria-busy')) return;
+  try { const r = await api('/api/radio'); if (r.running) follow(r); } catch { /* shown on the next action */ }
+}
+
 /* views */
 function line() {
   const cur = document.querySelector('.tabs a[aria-current="page"]');
   if (cur) $('tab-line').style.transform = `translateX(${cur.offsetLeft + (cur.offsetWidth - 20) / 2}px)`;
 }
+const VIEWS = ['console', 'playlists', 'radio'];
 function route(animate = true) {
-  const pl = location.hash === '#playlists';
+  const v = VIEWS.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'console';
   const swap = () => {
-    $('view-console').hidden = pl; $('view-playlists').hidden = !pl;
-    for (const [id, on] of [['tab-console', !pl], ['tab-playlists', pl]]) on ? $(id).setAttribute('aria-current', 'page') : $(id).removeAttribute('aria-current');
+    for (const k of VIEWS) {
+      $(`view-${k}`).hidden = k !== v;
+      k === v ? $(`tab-${k}`).setAttribute('aria-current', 'page') : $(`tab-${k}`).removeAttribute('aria-current');
+    }
     line();
   };
   animate && document.startViewTransition && !calm.matches ? document.startViewTransition(swap) : swap();
-  if (pl) shelf();
+  if (v === 'playlists') shelf();
+  if (v === 'radio') radioTab();
 }
 addEventListener('hashchange', () => route());
 addEventListener('resize', line);

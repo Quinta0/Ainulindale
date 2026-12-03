@@ -78,11 +78,12 @@ def status() -> dict:
 def playlists() -> dict:
     nd = d.navidrome()
     fams = [rx for _, rx, _, _ in d.families()]
+    pls = [{"id": p["id"], "name": p["name"], "songs": p.get("songCount", 0), "duration": p.get("duration", 0),
+            "created": p.get("created", ""), "cover": p.get("coverArt", "")} for p in (nd.playlists() if nd else [])]
     return {"navidrome": d.NAVIDROME_URL, "lb": bool(d.LB_USER),
-            "mixes": {m.name: m.tracks for m in d.configured_mixes()}, "playlists": [
-        {"id": p["id"], "name": p["name"], "songs": p.get("songCount", 0), "duration": p.get("duration", 0),
-         "created": p.get("created", ""), "cover": p.get("coverArt", "")}
-        for p in (nd.playlists() if nd else []) if any(rx.match(p["name"]) for rx in fams)]}
+            "mixes": {m.name: m.tracks for m in d.configured_mixes()},
+            "playlists": [p for p in pls if any(rx.match(p["name"]) for rx in fams)],
+            "radios": sorted((p for p in pls if p["name"].startswith("Radio: ")), key=lambda p: p["created"], reverse=True)}
 
 
 def playlist_tracks(pid: str) -> list:
@@ -94,26 +95,41 @@ def playlist_tracks(pid: str) -> list:
             for t in pl.get("entry", []) or []]
 
 
-_previews: dict[str, subprocess.Popen] = {}
-_previews_lock = threading.Lock()
+_jobs: dict[str, subprocess.Popen] = {}
+_jobs_lock = threading.Lock()
 
 
-def mix_preview(mix: str, start: bool) -> dict:
-    """Runs in the background: a cold cache means minutes of 1-call-a-second lookups, longer than a request."""
-    path = f"/tmp/ainulindale-preview-{mix}.txt"
-    with _previews_lock:
-        p = _previews.get(mix)
+def job(key: str, args: list[str], start: bool, idle: str) -> dict:
+    """discover.py in the background, its output in a file: a cold cache (or a download) outlasts a request."""
+    path = f"/tmp/ainulindale-{key}.txt"
+    with _jobs_lock:
+        p = _jobs.get(key)
         if start and (p is None or p.poll() is not None):
             with open(path, "w") as f:
-                p = _previews[mix] = subprocess.Popen(["sh", "/run/ainulindale-py", "preview", mix], stdout=f,
-                                                      stderr=subprocess.STDOUT, start_new_session=True)
+                p = _jobs[key] = subprocess.Popen(["sh", "/run/ainulindale-py", *args], stdout=f,
+                                                  stderr=subprocess.STDOUT, start_new_session=True)
     running = p is not None and p.poll() is None
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             out = f.read().strip()
     except OSError:
         out = ""
-    return {"running": running, "output": out or ("Picking…" if running else "nothing to pick right now")}
+    return {"running": running, "output": out or ("Working…" if running else idle)}
+
+
+def mix_preview(mix: str, start: bool) -> dict:
+    return job(f"preview-{mix}", ["preview", mix], start, "nothing to pick right now")
+
+
+def radio(ids: list[str] | None = None) -> dict:
+    return job("radio", ["radio", *(ids or [])], ids is not None, "")
+
+
+def library_search(q: str) -> list:
+    res = d.navidrome().call("search3", query=q, songCount=40, artistCount=0, albumCount=0)
+    return [{"id": s["id"], "title": s.get("title", ""), "artist": s.get("artist", ""), "album": s.get("album", ""),
+             "duration": s.get("duration", 0), "cover": s.get("coverArt", "")}
+            for s in res.get("searchResult3", {}).get("song", []) or []]
 
 
 def log_tail(lines: int = 200) -> str:
@@ -209,6 +225,10 @@ class Handler(BaseHTTPRequestHandler):
                 if mix not in d.PRESETS:
                     return self.send(400, {"error": "unknown mix"})
                 return self.send(200, mix_preview(mix, start=False))
+            if url.path == "/api/library":
+                return self.send(200, library_search(q.get("q", [""])[0].strip()[:200]))
+            if url.path == "/api/radio":
+                return self.send(200, radio())
             if url.path == "/api/playlist":
                 return self.send(200, playlist_tracks(q["id"][0]))
             if url.path == "/api/cover":  # proxied so the Navidrome login never reaches the browser
@@ -248,6 +268,13 @@ class Handler(BaseHTTPRequestHandler):
                 if mix not in d.PRESETS:
                     return self.send(400, {"error": f"unknown mix '{mix[:40]}'"})
                 return self.send(202, mix_preview(mix, start=True))
+            if self.path == "/api/radio":
+                ids = [str(i) for i in self.body().get("ids", [])]
+                if not 1 <= len(ids) <= 5 or not all(re.fullmatch(r"[\w-]{1,80}", i) for i in ids):
+                    return self.send(400, {"error": "pick one to five songs"})
+                if radio()["running"] or tick_running():
+                    return self.send(409, {"error": "a tick or another radio is running, try again when it is done"})
+                return self.send(202, radio(ids))
             if self.path == "/api/search":
                 text = str(self.body().get("q", "")).strip()[:200]
                 if len(text) < 3:

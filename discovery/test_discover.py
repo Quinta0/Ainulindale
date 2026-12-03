@@ -215,6 +215,33 @@ assert bridges[0]["_why"] == "nJ ← nBr → nP", bridges[0]["_why"]
 assert d.playlist_comment(d.PRESETS["bridges"], bridges).startswith("Made by Ainulindale: artists between nJ and nP")
 d.lb_top_artists, d.known_artists = real_top, real_known
 
+# radio: your songs first, one more by their artist, then its neighbours, known ones included (K): owned
+# tracks are what Explo finds instead of downloading. A song whose artist has no MBID is kept, not walked from.
+class Radio:
+    def call(self, endpoint, **p):
+        assert endpoint == "getArtist", endpoint
+        return {"artist": {"musicBrainzId": {"nd-a": "A"}.get(p["id"])}}
+
+    def all_songs(self):
+        return []
+
+    def artists(self):
+        return []
+
+
+d.navidrome = Radio
+d.taste.cache_clear()
+picked = [{"title": "A-song0", "artist": "nA", "album": "A-lp", "artistId": "nd-a"},
+          {"title": "Mine", "artist": "nobody", "artistId": "nd-none"}]
+radio = d.build_radio(picked, 6, random.Random(1))
+assert [t["_why"] for t in radio[:3]] == ["your pick", "your pick", "more from nA"], radio
+assert radio[2]["artist"] == "nA" and radio[2]["title"] != "A-song0"
+assert {t["artist"] for t in radio[3:]} == {"nC", "nD", "nK"} and len(radio) == 6, radio
+assert {t["_why"] for t in radio[3:]} == {"nA → nC", "nA → nD", "nA → nK"}
+assert d.radio_name(picked) == "Radio: A-song0 + 1"
+d.navidrome = lambda: None
+d.taste.cache_clear()
+
 for mix in d.PRESETS.values():  # names Explo produces are the names retention recognises
     pid, name = mix.ids(dt.date(2026, 11, 27))
     fam = next(f for f in d.families() if f[0].startswith(mix.name))

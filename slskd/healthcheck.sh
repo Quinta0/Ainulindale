@@ -9,10 +9,12 @@
 #                                            nothing slskd can do on its own.
 #   logged out, VPN tunnel down           -> healthy: nothing slskd can do, gluetun heals
 #                                            itself and slskd's VPN integration reconnects.
-#   logged out, VPN fine                  -> ask slskd to reconnect, report unhealthy.
-#                                            start.sh needs three failures in a row before it
-#                                            restarts slskd, so a reconnect that works never
-#                                            causes a restart.
+#   logged out, VPN fine                  -> unhealthy, but no forced reconnect: slskd retries
+#                                            on its own with backoff. Forcing reconnects (and
+#                                            restarting, which resets the backoff) hammers the
+#                                            Soulseek server, which then ignores logins from
+#                                            this IP and keeps us locked out. start.sh only
+#                                            restarts slskd after 30 failures in a row.
 
 PORT="${SLSKD_HTTP_PORT:-5030}"
 KEY="${SLSKD_API_KEY##*;}"            # tolerate the "role=..;cidr=..;key" form
@@ -43,10 +45,5 @@ if [ "${SLSKD_VPN:-false}" = "true" ]; then
   fi
 fi
 
-if jq -e '.isConnecting or .isLoggingIn' >/dev/null 2>&1 <<<"$state"; then
-  echo "Soulseek login in progress"
-else
-  get --method=PUT --body-data='' --header "X-API-Key: ${KEY}" "${API}/api/v0/server" >/dev/null
-  echo "logged out of Soulseek ($(jq -r '.state' <<<"$state")), reconnect requested"
-fi
+echo "logged out of Soulseek ($(jq -r '.state' <<<"$state")), slskd is retrying"
 exit 1

@@ -123,8 +123,10 @@ fi
     fails=0
     while kill -0 $pid 2>/dev/null; do
       if out="$(timeout 20 /ainulindale/healthcheck.sh 2>&1)"; then fails=0
-      else fails=$((fails + 1)); say "slskd check failed ($fails/3): $out"; fi
-      [ $fails -ge 3 ] && { say "restarting slskd"; kill $pid; break; }
+      else fails=$((fails + 1)); say "slskd check failed ($fails/30): $out"; fi
+      # 30 min: slskd reconnects on its own; restarting sooner resets its backoff and
+      # gets the VPN IP throttled by the Soulseek server (logins silently time out)
+      [ $fails -ge 30 ] && { say "restarting slskd"; kill $pid; break; }
       sleep 60
     done
     wait $pid

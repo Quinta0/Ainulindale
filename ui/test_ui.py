@@ -1,5 +1,8 @@
 """Offline self-check for the web UI's search ranking and peer failover: python3 ui/test_ui.py"""
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -51,4 +54,12 @@ ui.failover([f("hasko", "Howl.flac"), f("fresh", "Howl.flac")])
 assert sent == ["fresh"] and [x["user"] for x in ui._next[("fresh", "M\\fresh\\Howl.flac")]] == ["hasko"]
 ui.failover([f("hasko", "Howl.flac")])
 assert sent == ["fresh", "hasko"]
+
+# the page's script parses (the Python checks never load it); skipped where node is missing
+if shutil.which("node"):
+    page = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"), encoding="utf-8").read()
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as js:
+        js.write("\n".join(re.findall(r"<script[^>]*>(.*?)</script>", page, re.S)))
+    check = subprocess.run(["node", "--check", js.name], capture_output=True, text=True)
+    assert check.returncode == 0, check.stderr
 print("ok")

@@ -365,7 +365,8 @@ def db():
     global _db
     if _db is None:
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        _db = sqlite3.connect(DB_FILE, timeout=30)
+        # the web UI reads it from its request threads; sqlite3 serialises access to a shared connection
+        _db = sqlite3.connect(DB_FILE, timeout=30, check_same_thread=False)
         _db.executescript("""
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
@@ -648,7 +649,7 @@ def walk(seeds: dict[str, float], fanout: int, rng: random.Random):
                 log(f"discovery: similar artists for {m} failed: {e}")
                 continue
             for sm, name, s in sims:
-                if sm in visited:
+                if sm in visited or s <= 0:  # a 0 score adds nothing and has no route to it
                     continue
                 c = frontier[m] * s
                 # summed, then normalised below: an artist similar to several of yours beats one
@@ -1026,6 +1027,9 @@ def radio_name(songs: list[dict]) -> str:
 
 def make_radio(ids: list[str]) -> int:
     """`radio <song id>...`: build the playlist, hand it to Explo, which downloads what Navidrome lacks."""
+    if not ids:
+        print("usage: radio <navidrome song id> [... up to 5]")
+        return 2
     nd = navidrome()
     if not nd:
         log("radio: needs NAVIDROME_URL and NAVIDROME_USERNAME")

@@ -5,6 +5,7 @@ import random
 import re
 import sys
 import tempfile
+import threading
 
 os.environ.update(WEB_DATA_PATH=tempfile.mkdtemp(), LISTENBRAINZ_USER="me", LISTENBRAINZ_USER_TOKEN="t")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -124,6 +125,15 @@ assert [t["title"] for t in d.unique_titles(st_jude)] == ["Cavorting", "Acrylic"
 # consensus: D is similar to both seeds, so it outranks C, which only A knows
 layer = next(d.walk({"A": 1, "B": 1}, 2, random.Random(1)))[1]
 assert layer["D"]["score"] > layer["C"]["score"], layer
+# a 0 similarity is skipped, not left without a route (KeyError) or divided by (ZeroDivisionError)
+real_sim = d.similar_artists
+d.similar_artists = lambda m: [("Z0", "zero", 0.0)] if m == "A" else real_sim(m)
+assert "Z0" not in next(d.walk({"A": 1}, 1, random.Random(1)), (0, {}))[1]
+d.similar_artists = real_sim
+# the web UI reads the database from its request threads
+_got = []
+d.whys("x"); _t = threading.Thread(target=lambda: _got.append(d.whys("x"))); _t.start(); _t.join()
+assert _got == [{}], "SQLite refused a second thread"
 
 # diversity: a seed with a huge neighbourhood still supplies at most its share (cap 4 of 6 here)
 GRAPH.update(S=[f"s{i}" for i in range(20)], T=["t0", "t1", "t2"], U=["u0", "u1", "u2"])

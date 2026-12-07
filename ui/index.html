@@ -514,7 +514,7 @@ function card(p, navidrome) {
     el('summary', {}, img, el('div', {},
       el('div', { className: 'when', textContent: p.when }),
       el('div', { className: 'meta' }, el('span', { textContent: `${p.songs} songs` }), el('span', { textContent: hms(p.duration) })),
-      el('div', { className: 'acts' }, el('a', { className: 'link', href: `${navidrome}/app/#/playlist/${p.id}/show`, target: '_blank', rel: 'noopener', textContent: 'Open in Navidrome' }), p.fill ? fillBtn(p) : '')),
+      el('div', { className: 'acts' }, el('a', { className: 'link', href: `${navidrome}/app/#/playlist/${p.id}/show`, target: '_blank', rel: 'noopener', textContent: 'Open in Navidrome' }), p.fill ? fillBtn(p) : ''))),
     list);
   details.addEventListener('toggle', async () => {
     if (!details.open || list.childElementCount) return;

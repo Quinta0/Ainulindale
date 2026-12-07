@@ -189,7 +189,7 @@ def track_id(f: dict) -> str:
 
 def same_track(a: dict, b: dict) -> bool:
     # ponytail: title + length within one search; two different "Intro"s with no length reported can mix
-    if not track_id(a) or track_id(a) != track_id(b) or (a["ext"] in LOSSLESS) != (b["ext"] in LOSSLESS):
+    if not track_id(a) or track_id(a) != track_id(b):
         return False
     return not (a.get("length") and b.get("length")) or abs(a["length"] - b["length"]) <= 3
 
@@ -206,7 +206,9 @@ def enqueue(user: str, files: list[dict], search: str = "") -> None:
     line = {}
     for f in files:
         me = next((r for r in results if r["user"] == user and r["filename"] == f["filename"]), None)
-        line[f["filename"]] = [r for r in results if me and r["user"] != user and same_track(me, r)]
+        same = [r for r in results if me and r["user"] != user and same_track(me, r)]
+        # every peer in your format first (best first, as ranked), then the other formats as a last resort
+        line[f["filename"]] = sorted(same, key=lambda r: (r["ext"] in LOSSLESS) != (me["ext"] in LOSSLESS))
     try:
         post_download(user, files)
     except Exception:  # offline, or gone from the network: straight to the next peer
@@ -221,9 +223,10 @@ def enqueue(user: str, files: list[dict], search: str = "") -> None:
 
 
 def failover(alts: list[dict]) -> None:
-    """The next peer in line that has not refused in the last half hour; theirs is what is left of the line."""
+    """The next peer in line; one that refused in the last half hour waits at the back rather than being dropped.
+    Theirs is what is left of the line."""
     now = time.time()
-    alts = [a for a in alts if now - _shy.get(a["user"], 0) > 1800]
+    alts = sorted(alts, key=lambda a: now - _shy.get(a["user"], 0) <= 1800)
     for i, a in enumerate(alts):
         try:
             post_download(a["user"], [a])
@@ -235,7 +238,7 @@ def failover(alts: list[dict]) -> None:
         d.log(f"web UI: retrying {a['name']} from {a['user']}")
         return
     if alts:
-        d.log(f"web UI: no peer left to try for {alts[0]['name']}")
+        d.log(f"web UI: no peer or format left to try for {alts[0]['name']}, giving up on it")
 
 
 def check_refusals() -> None:

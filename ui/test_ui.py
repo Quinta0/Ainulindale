@@ -21,22 +21,34 @@ assert [x["user"] for x in sorted(files, key=ui.rank)] == ["hires", "short", "lo
 
 assert ui.track_id(f("a", "Covet - Effloresce - 06 - Howl.flac")) == ui.track_id(f("b", "0106 - Howl.flac")) == "howl"
 assert not ui.same_track(f("a", "06 - Howl.flac"), f("b", "06 - Howl.flac", length=260))  # another song
-assert not ui.same_track(f("a", "06 - Howl.flac"), f("b", "06 - Howl.mp3", "mp3"))       # not what you picked
+assert ui.same_track(f("a", "06 - Howl.flac"), f("b", "06 - Howl.mp3", "mp3"))  # another format: a last resort
 
 # hasko refuses, offline is gone, swift has it: the line moves on and remembers who is after swift
 sent = []
 ui.post_download = lambda user, fs: (_ for _ in ()).throw(OSError("offline")) if user == "offline" else sent.append(user)
 ui._searches["s"] = sorted([f("hasko", "0106 - Howl.flac"), f("offline", "06 Howl.flac"),
                             f("swift", "Covet - Effloresce - 06 - Howl.flac", queue=3),
-                            f("last", "Howl.flac", queue=9), f("other", "0105 - Falkor.flac")], key=ui.rank)
+                            f("last", "Howl.flac", queue=9), f("other", "0105 - Falkor.flac"),
+                            f("mp3", "06 - Howl.mp3", "mp3", bitRate=320)], key=ui.rank)
 ui.enqueue("hasko", [{"filename": "M\\hasko\\0106 - Howl.flac", "size": 100}], "s")
 assert sent == ["hasko"] and [a["user"] for a in ui._next[("hasko", "M\\hasko\\0106 - Howl.flac")]] == \
-    ["offline", "swift", "last"]
+    ["offline", "swift", "last", "mp3"]
 ui.sk = lambda path, *a, **k: [{"username": "hasko", "directories": [{"files": [
     {"filename": "M\\hasko\\0106 - Howl.flac", "state": "Completed, Rejected"}]}]}]
 ui.check_refusals()
 ui.check_refusals()  # once only
 assert sent == ["hasko", "swift"], sent
-assert [a["user"] for a in ui._next[("swift", "M\\swift\\Covet - Effloresce - 06 - Howl.flac")]] == ["last"]
+assert [a["user"] for a in ui._next[("swift", "M\\swift\\Covet - Effloresce - 06 - Howl.flac")]] == ["last", "mp3"]
 assert "hasko" in ui._shy and "offline" in ui._shy
+# an mp3 you picked falls back to the flacs only after every other mp3
+ui._searches["t"] = sorted([f("a", "x.mp3", "mp3", bitRate=320), f("b", "x.flac"), f("c", "x.mp3", "mp3", bitRate=128)],
+                           key=ui.rank)
+ui.enqueue("a", [{"filename": "M\\a\\x.mp3", "size": 100}], "t")
+assert [x["user"] for x in ui._next[("a", "M\\a\\x.mp3")]] == ["c", "b"]
+# a peer that refused lately is tried last, not skipped: nobody else left means asking them again
+sent.clear()
+ui.failover([f("hasko", "Howl.flac"), f("fresh", "Howl.flac")])
+assert sent == ["fresh"] and [x["user"] for x in ui._next[("fresh", "M\\fresh\\Howl.flac")]] == ["hasko"]
+ui.failover([f("hasko", "Howl.flac")])
+assert sent == ["fresh", "hasko"]
 print("ok")

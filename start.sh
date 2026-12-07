@@ -115,15 +115,39 @@ mkdir -p "$SLSKD_INCOMPLETE_DIR" "${DOWNLOAD_DIR%/}"
 if grep -qE '^(directories|soulseek|web):' /config/slskd/slskd.yml; then
   say "WARN: config/slskd/slskd.yml has directories:/soulseek:/web: blocks; they override .env (old file?)"
 fi
+gapi() { # gluetun control server: method path [json body]
+  python3 - "$@" <<'PY'
+import os, sys, urllib.request as u
+body = sys.argv[3].encode() if len(sys.argv) > 3 else None
+req = u.Request("http://localhost:8000" + sys.argv[2], method=sys.argv[1], data=body,
+                headers={"X-API-Key": os.environ["GLUETUN_API_KEY"], "Content-Type": "application/json"})
+print(u.urlopen(req, timeout=10).read().decode())
+PY
+}
 (
   while :; do
     $RUN "$SLSKD_HOME/slskd" &
     pid=$!
     sleep 180 # start period: first login can take a while
-    fails=0
+    fails=0 nopf=0
     while kill -0 $pid 2>/dev/null; do
-      if out="$(timeout 20 /ainulindale/healthcheck.sh 2>&1)"; then fails=0
-      else fails=$((fails + 1)); say "slskd check failed ($fails/30): $out"; fi
+      if out="$(timeout 20 /ainulindale/healthcheck.sh 2>&1)"; then fails=0 nopf=0
+      else
+        fails=$((fails + 1)); say "slskd check failed ($fails/30): $out"
+        # gluetun asks for a forwarded port once per connection and gives up on a timeout, and
+        # slskd will not log in without one. 5 min logged out with no port: reconnect the VPN
+        # (another server, another try). slskd is not logged in, so this costs Soulseek nothing.
+        if [ $PF = true ]; then
+          port="$(gapi GET /v1/portforward 2>/dev/null | jq -r '.port // 0' 2>/dev/null)"
+          if [ "${port:-0}" -gt 0 ] 2>/dev/null; then nopf=0; else nopf=$((nopf + 1)); fi
+          if [ $nopf -ge 5 ]; then
+            say "no forwarded port from the VPN for 5 min (slskd waits for one), reconnecting the VPN"
+            gapi PUT /v1/vpn/status '{"status":"stopped"}' >/dev/null && sleep 3
+            gapi PUT /v1/vpn/status '{"status":"running"}' >/dev/null || say "could not reconnect the VPN"
+            nopf=0
+          fi
+        fi
+      fi
       # 30 min: slskd reconnects on its own; restarting sooner resets its backoff and
       # gets the VPN IP throttled by the Soulseek server (logins silently time out)
       [ $fails -ge 30 ] && { say "restarting slskd"; kill $pid; break; }

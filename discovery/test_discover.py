@@ -288,4 +288,9 @@ for mix in d.PRESETS.values():  # names Explo produces are the names retention r
     m = re.match(r"^(?:Discovery-(\w+)|Lastfm-Recommended)-(\d{4})-[A-Za-z]+(\d{1,3})$", name)
     assert f"custom-{m.group(1).lower()}-{m.group(2)}-{int(m.group(3))}" == pid
 assert d.PRESETS["daily"].ids(dt.date(2026, 11, 27))[1] == "Discovery-Daily-2026-Day331"
+junk = ["Intro", "Skit #2", "Closer (Live at Wembley)", "Closer - Live", "Closer (Burial Remix)", "Closer [Demo]"]
+keep = ["Closer", "Closer (Original Mix)", "Closer (Remastered 2011)", "Introspection", "Alive", "Live Forever"]
+assert all(d.is_junk({"recording_name": n}) for n in junk), [n for n in junk if not d.is_junk({"recording_name": n})]
+assert not any(d.is_junk({"recording_name": n}) for n in keep), [n for n in keep if d.is_junk({"recording_name": n})]
+assert d.is_junk({"recording_name": "x", "length": 40_000}) and not d.is_junk({"recording_name": "x", "length": 200_000})
 print("ok")

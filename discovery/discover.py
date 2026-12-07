@@ -199,28 +199,15 @@ class Slskd:
     def server_state(self) -> dict:
         return http_json(f"{self.url}/api/v0/server", headers={"X-API-Key": self.key}, timeout=10, retries=0)
 
-    def connect(self) -> None:
-        http_json(f"{self.url}/api/v0/server", method="PUT", headers={"X-API-Key": self.key},
-                  timeout=10, retries=0, allow_empty=True)
-
     def wait_until_logged_in(self, minutes: int) -> bool:
-        """True once slskd reports Connected+LoggedIn. Nudges a reconnect while waiting."""
+        """True once slskd reports Connected+LoggedIn. Only watches: forcing reconnects resets slskd's own
+        backoff and gets this IP ignored by the Soulseek server (see slskd/healthcheck.sh)."""
         deadline = time.monotonic() + minutes * 60
-        nudged_at = None  # not 0.0: monotonic() itself can be < 120 right after a host boot
         while True:
             try:
                 st = self.server_state()
                 if st.get("isConnected") and st.get("isLoggedIn"):
                     return True
-                desc = st.get("state", "unknown")
-                transitioning = st.get("isConnecting") or st.get("isLoggingIn")
-                if not transitioning and (nudged_at is None or time.monotonic() - nudged_at > 120):
-                    log(f"slskd is '{desc}', asking it to reconnect")
-                    try:
-                        self.connect()
-                    except HttpError as e:
-                        log(f"reconnect request failed: {e}")
-                    nudged_at = time.monotonic()
             except HttpError as e:
                 log(f"slskd not reachable at {self.url}: {e}")
             if time.monotonic() >= deadline:
@@ -447,11 +434,24 @@ def similar_artists(mbid: str, limit: int = 40) -> list[tuple[str, str, float]]:
     return [(m, n, s / top) for m, n, s in rows[:limit]]
 
 
+# ponytail: title/length heuristic; an "Intro" that is a real song, or a sub-minute grindcore track, is lost
+JUNK_TAG = re.compile(r"[(\[]\s*[^)\]]*\b(live|remix|demo|karaoke|instrumental|commentary)\b|"
+                      r"\s[-–]\s.*\b(live|remix|demo|karaoke|instrumental)\b", re.I)
+JUNK_TITLE = re.compile(r"^(intro|outro|interlude|skit|prelude)\b", re.I)
+
+
+def is_junk(r: dict) -> bool:
+    """Popularity and session lists are full of skits, intros, live takes and remixes: not a song to discover by."""
+    title = r.get("recording_name", "")
+    return bool(JUNK_TAG.search(title) or JUNK_TITLE.match(title.strip())
+                or 0 < (r.get("length") or 0) < 60_000)
+
+
 def similar_recordings(mbid: str) -> list[dict]:
     """Songs played in the same listening sessions as this one, best first (up to 100). Empty for songs with
     few listens, and for a recording MBID that is not the one ListenBrainz files the song under."""
     return [r for r in cached(LB_SIMILAR_REC, 30, recording_mbids=mbid, algorithm=LB_SIMILAR_REC_ALGO) or []
-            if r.get("recording_mbid") and r["recording_mbid"] != mbid]
+            if r.get("recording_mbid") and r["recording_mbid"] != mbid and not is_junk(r)]
 
 
 def recording_artists(mbids: list[str]) -> dict[str, list[str]]:
@@ -466,7 +466,7 @@ def recording_artists(mbids: list[str]) -> dict[str, list[str]]:
 
 
 def top_recordings(mbid: str) -> list[dict]:
-    return cached(f"{LB_API}/popularity/top-recordings-for-artist/{mbid}", 30) or []
+    return [r for r in cached(f"{LB_API}/popularity/top-recordings-for-artist/{mbid}", 30) or [] if not is_junk(r)]
 
 
 def top_album(mbid: str) -> dict | None:

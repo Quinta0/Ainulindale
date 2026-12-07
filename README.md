@@ -43,7 +43,7 @@ Updating slskd or Explo is a version bump in `.env`/compose and a restart; the n
 - **Status**: VPN address and forwarded port, Soulseek login, whether a tick is running, the last tick's outcome per source
 - **Run a tick now** and **preview pruning** (a dry run)
 - **Playlists** tab: every discovery playlist in Navidrome as a card, grouped by source, with its cover; open one for the track list (★ marks starred tracks, which survive pruning) or jump to it in Navidrome
-- **Search Soulseek**: lossless and free upload slots first; download one file or the whole folder into `music/slskd/`
+- **Search Soulseek**: best quality first, then free upload slots and short queues; download one file or the whole folder into `music/slskd/`. A peer that refuses or is offline is skipped for the next one sharing the same track
 - **Radio** tab: search your Navidrome library, pick one to five songs, and get a playlist around them: your songs, one more by each of their artists, then a track each by their closest neighbours on ListenBrainz (`RADIO_TRACKS`, 30). Songs you own are used as they are, the rest is downloaded. Radios are named *Radio: <song>*, are never pruned, and making the same one again replaces it. The artists need MusicBrainz tags in your files for the neighbours to be found
 - **Downloads** in progress, and the **discovery log**
 

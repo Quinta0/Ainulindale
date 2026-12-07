@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +35,8 @@ LOG_FILE = "/config/logs/discovery.log"
 JOB_FILE = "/run/ainulindale.job"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
 AUDIO = {e.lstrip(".") for e in d.AUDIO_EXT}
+LOSSLESS = {"flac", "wav", "aiff", "ape"}
+FAILED = re.compile(r"Rejected|Errored|TimedOut")  # not Cancelled: that one was you
 
 slskd = d.Slskd(d.SLSKD_URL, d.SLSKD_API_KEY)
 
@@ -156,9 +159,105 @@ def search_results(sid: str) -> dict:
                           "sampleRate": f.get("sampleRate"), "length": f.get("length"),
                           "free": r.get("hasFreeUploadSlot", False), "speed": r.get("uploadSpeed", 0),
                           "queue": r.get("queueLength", 0)})
-    lossless = {"flac", "wav", "aiff", "ape"}
-    files.sort(key=lambda f: (f["ext"] not in lossless, not f["free"], -(f["bitRate"] or 0), -f["speed"]))
+    files.sort(key=rank)
+    with _lock:
+        _searches[sid] = files
+        while len(_searches) > 20:
+            _searches.popitem(last=False)
     return {"done": meta.get("isComplete", False), "state": meta.get("state"), "files": files[:300]}
+
+
+def rank(f: dict) -> tuple:
+    """Quality first (hi-res, lossless, then lossy by 32 kbps tier), then a free slot, a short queue, speed."""
+    ll = f["ext"] in LOSSLESS
+    quality = -(f["bitDepth"] or 16) if ll else -((f["bitRate"] or 0) // 32)
+    return (not ll, quality, not f["free"], f["queue"], -f["speed"])
+
+
+# --- a refused download moves on to the next peer sharing the same track -------------
+_searches: collections.OrderedDict[str, list] = collections.OrderedDict()  # search id -> ranked files
+_next: dict[tuple[str, str], list[dict]] = {}  # (user, filename) we queued -> who to try after them, best first
+_shy: dict[str, float] = {}  # user -> when they last refused or were offline
+_lock = threading.Lock()
+
+
+def track_id(f: dict) -> str:
+    """'Covet - Effloresce - 06 - Howl.flac' and '0106 - Howl.flac' are the same track."""
+    stem = f["name"].rsplit(".", 1)[0].rsplit(" - ", 1)[-1]
+    return d.title_key(re.sub(r"^\d+[\s.\-_]*", "", stem))
+
+
+def same_track(a: dict, b: dict) -> bool:
+    # ponytail: title + length within one search; two different "Intro"s with no length reported can mix
+    if not track_id(a) or track_id(a) != track_id(b) or (a["ext"] in LOSSLESS) != (b["ext"] in LOSSLESS):
+        return False
+    return not (a.get("length") and b.get("length")) or abs(a["length"] - b["length"]) <= 3
+
+
+def post_download(user: str, files: list[dict]) -> None:
+    sk(f"transfers/downloads/{urllib.parse.quote(user, safe='')}", "POST",
+       [{"filename": f["filename"], "size": int(f["size"])} for f in files], timeout=60)
+
+
+def enqueue(user: str, files: list[dict], search: str = "") -> None:
+    """Queue files from the peer you picked, and remember who else in that search has each one."""
+    with _lock:
+        results = list(_searches.get(search, []))
+    line = {}
+    for f in files:
+        me = next((r for r in results if r["user"] == user and r["filename"] == f["filename"]), None)
+        line[f["filename"]] = [r for r in results if me and r["user"] != user and same_track(me, r)]
+    try:
+        post_download(user, files)
+    except Exception:  # offline, or gone from the network: straight to the next peer
+        if not any(line.values()):
+            raise
+        _shy[user] = time.time()
+        for alts in line.values():
+            failover(alts)
+        return
+    with _lock:
+        _next.update({(user, fn): alts for fn, alts in line.items()})
+
+
+def failover(alts: list[dict]) -> None:
+    """The next peer in line that has not refused in the last half hour; theirs is what is left of the line."""
+    now = time.time()
+    alts = [a for a in alts if now - _shy.get(a["user"], 0) > 1800]
+    for i, a in enumerate(alts):
+        try:
+            post_download(a["user"], [a])
+        except Exception:  # noqa: BLE001 - offline: next
+            _shy[a["user"]] = now
+            continue
+        with _lock:
+            _next[(a["user"], a["filename"])] = alts[i + 1:]
+        d.log(f"web UI: retrying {a['name']} from {a['user']}")
+        return
+    if alts:
+        d.log(f"web UI: no peer left to try for {alts[0]['name']}")
+
+
+def check_refusals() -> None:
+    """A download that was refused, errored or timed out is retried from the next peer, once."""
+    for u in sk("transfers/downloads") or []:
+        for f in (f for dr in u.get("directories", []) for f in dr.get("files", [])):
+            state, key = f.get("state", ""), (u["username"], f["filename"])
+            if FAILED.search(state) or "Succeeded" in state:
+                with _lock:
+                    alts = _next.pop(key, None)
+                if alts is not None and FAILED.search(state):
+                    _shy[u["username"]] = time.time()
+                    failover(alts)
+
+
+def watch_refusals() -> None:
+    while True:
+        time.sleep(20)
+        try:
+            check_refusals()
+        except Exception as e:  # noqa: BLE001 - slskd restarting: look again next time
+            d.log(f"web UI: could not check downloads for refusals ({type(e).__name__}: {e})")
 
 
 def downloads() -> list:
@@ -287,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
                 files = [{"filename": f["filename"], "size": int(f["size"])} for f in b.get("files", [])][:200]
                 if not (b.get("user") and files):
                     return self.send(400, {"error": "nothing to download"})
-                sk(f"transfers/downloads/{urllib.parse.quote(b['user'], safe='')}", "POST", files, timeout=60)
+                enqueue(str(b["user"]), files, str(b.get("search", "")))
                 return self.send(201, {"queued": len(files)})
             self.send(404, {"error": "not found"})
         except Exception as e:  # noqa: BLE001
@@ -298,4 +397,6 @@ if __name__ == "__main__":
     if not (USER and PASS):
         d.log("WARN: web UI has no login; set the slskd web username and password")
     d.log(f"web UI on :{PORT}")
+    if d.SLSKD_URL and d.SLSKD_API_KEY:
+        threading.Thread(target=watch_refusals, daemon=True).start()
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()

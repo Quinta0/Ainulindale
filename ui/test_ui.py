@@ -1,0 +1,42 @@
+"""Offline self-check for the web UI's search ranking and peer failover: python3 ui/test_ui.py"""
+import os
+import sys
+import tempfile
+
+os.environ.update(WEB_DATA_PATH=tempfile.mkdtemp())
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "discovery"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ui  # noqa: E402
+
+
+def f(user, name, ext="flac", free=True, queue=0, length=200, bitRate=None, bitDepth=None):
+    return {"user": user, "filename": f"M\\{user}\\{name}", "name": name, "size": 100, "ext": ext, "free": free,
+            "queue": queue, "speed": 1, "length": length, "bitRate": bitRate, "bitDepth": bitDepth}
+
+
+# quality first, then a free slot, then the shorter queue
+files = [f("mp3", "x.mp3", "mp3", bitRate=320), f("busy", "x.flac", free=False, queue=1),
+         f("long", "x.flac", queue=50), f("short", "x.flac", queue=2), f("hires", "x.flac", free=False, bitDepth=24)]
+assert [x["user"] for x in sorted(files, key=ui.rank)] == ["hires", "short", "long", "busy", "mp3"]
+
+assert ui.track_id(f("a", "Covet - Effloresce - 06 - Howl.flac")) == ui.track_id(f("b", "0106 - Howl.flac")) == "howl"
+assert not ui.same_track(f("a", "06 - Howl.flac"), f("b", "06 - Howl.flac", length=260))  # another song
+assert not ui.same_track(f("a", "06 - Howl.flac"), f("b", "06 - Howl.mp3", "mp3"))       # not what you picked
+
+# hasko refuses, offline is gone, swift has it: the line moves on and remembers who is after swift
+sent = []
+ui.post_download = lambda user, fs: (_ for _ in ()).throw(OSError("offline")) if user == "offline" else sent.append(user)
+ui._searches["s"] = sorted([f("hasko", "0106 - Howl.flac"), f("offline", "06 Howl.flac"),
+                            f("swift", "Covet - Effloresce - 06 - Howl.flac", queue=3),
+                            f("last", "Howl.flac", queue=9), f("other", "0105 - Falkor.flac")], key=ui.rank)
+ui.enqueue("hasko", [{"filename": "M\\hasko\\0106 - Howl.flac", "size": 100}], "s")
+assert sent == ["hasko"] and [a["user"] for a in ui._next[("hasko", "M\\hasko\\0106 - Howl.flac")]] == \
+    ["offline", "swift", "last"]
+ui.sk = lambda path, *a, **k: [{"username": "hasko", "directories": [{"files": [
+    {"filename": "M\\hasko\\0106 - Howl.flac", "state": "Completed, Rejected"}]}]}]
+ui.check_refusals()
+ui.check_refusals()  # once only
+assert sent == ["hasko", "swift"], sent
+assert [a["user"] for a in ui._next[("swift", "M\\swift\\Covet - Effloresce - 06 - Howl.flac")]] == ["last"]
+assert "hasko" in ui._shy and "offline" in ui._shy
+print("ok")

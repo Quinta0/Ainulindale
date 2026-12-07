@@ -210,7 +210,7 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
           <input id="q" name="q" type="search" aria-label="Artist, album or track" placeholder="Artist, album or track" autocomplete="off" minlength="3" required>
           <button class="btn btn--primary" type="submit" id="search-btn">Search</button>
         </form>
-        <p class="status-line" id="search-status" aria-live="polite">Lossless first, then free upload slots. Downloads land in music/slskd.</p>
+        <p class="status-line" id="search-status" aria-live="polite">Best quality first, then free slots and short queues. A refused download moves on to the next peer by itself. Downloads land in music/slskd.</p>
         <div class="scroll"><ul class="list results" id="results"></ul></div>
       </section>
     </div>
@@ -374,7 +374,7 @@ $('search-form').addEventListener('submit', async (ev) => {
     for (let i = 0; i < 40 && token === searchToken; i++) {
       await new Promise((r) => setTimeout(r, 1500));
       const res = await api(`/api/search?id=${id}`);
-      render(res.files);
+      render(res.files, id);
       line.textContent = `${res.files.length} audio files${res.done ? '' : ', still searching…'}`;
       if (res.done) break;
     }
@@ -382,13 +382,13 @@ $('search-form').addEventListener('submit', async (ev) => {
   finally { $('search-btn').removeAttribute('aria-busy'); }
 });
 
-function render(files) {
+function render(files, search) {
   let fresh = 0;
   $('results').replaceChildren(...files.map((f) => {
     const one = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Download' });
     const all = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Folder' });
-    one.addEventListener('click', () => queue(one, f.user, [f]));
-    all.addEventListener('click', () => queue(all, f.user, files.filter((g) => g.user === f.user && g.dir === f.dir)));
+    one.addEventListener('click', () => queue(one, f.user, [f], search));
+    all.addEventListener('click', () => queue(all, f.user, files.filter((g) => g.user === f.user && g.dir === f.dir), search));
     const lossless = /^(flac|wav|aiff|ape)$/.test(f.ext), key = `${f.user}\0${f.filename}`;
     const li = el('li', seen.has(key) ? {} : { className: 'enter' });
     if (!seen.has(key)) { li.style.setProperty('--i', fresh++); seen.add(key); }
@@ -404,10 +404,10 @@ function render(files) {
   }));
 }
 
-async function queue(btn, user, files) {
+async function queue(btn, user, files, search) {
   btn.setAttribute('aria-busy', 'true');
   try {
-    const r = await api('/api/download', { method: 'POST', body: JSON.stringify({ user, files: files.map(({ filename, size }) => ({ filename, size })) }) });
+    const r = await api('/api/download', { method: 'POST', body: JSON.stringify({ user, search, files: files.map(({ filename, size }) => ({ filename, size })) }) });
     btn.textContent = `Queued ${r.queued}`; btn.disabled = true; downloads();
   } catch (e) { alertLine(`That didn't queue: ${e.message}`); }
   finally { btn.removeAttribute('aria-busy'); }

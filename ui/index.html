@@ -154,7 +154,9 @@ pre.log { margin: 0; padding: var(--space-5); background: var(--surface-sunken);
 .cover { width: 88px; aspect-ratio: 1; border-radius: var(--radius-s); background: var(--surface-sunken); object-fit: cover; display: block; }
 .pl .when { font: 500 20px/28px var(--font-sans); }
 .pl .meta { display: flex; flex-wrap: wrap; gap: 0 var(--space-4); font-size: 14px; line-height: 20px; color: var(--text-tertiary); margin-top: var(--space-2); }
-.pl .acts { margin-top: var(--space-3); }
+.pl .acts { margin-top: var(--space-3); display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); align-items: baseline; }
+button.link { background: none; border: 0; padding: 0; color: inherit; cursor: pointer; }
+button.link:disabled { cursor: progress; color: var(--text-tertiary); text-decoration: none; }
 .tracks { list-style: none; margin: 0; padding: 0 var(--space-6) var(--space-6); counter-reset: t; columns: 2 420px; column-gap: var(--space-8); }
 .tracks li { counter-increment: t; display: grid; grid-template-columns: 2.5em minmax(0, 1fr) auto; gap: var(--space-4); padding: var(--space-3) 0; border-top: 1px solid var(--line-hair); font-size: 14px; line-height: 20px; break-inside: avoid; }
 .tracks li::before { content: counter(t); text-align: right; color: var(--text-tertiary); font: 400 12px/20px var(--font-mono); }
@@ -484,6 +486,26 @@ function ghost(key, on) {
     el('div', { className: 'bar' }), el('div', { className: 'bar' })));
 }
 
+function fillBtn(p) { // inside <summary>: a click must not open the card
+  const b = el('button', { className: 'link', type: 'button', textContent: 'Fill gaps', title: 'Look again on Soulseek for the tracks this playlist is missing: every other peer, then the other formats' });
+  const said = (out) => out.trim().split('\n').pop().replace(/^.*\[ainulindale\] /, '');
+  b.addEventListener('click', async (e) => {
+    e.preventDefault();
+    b.disabled = true; b.textContent = 'Filling gaps…';
+    try {
+      let r = await api('/api/fill', { method: 'POST', body: JSON.stringify({ name: p.name }) });
+      while (r.running) {
+        b.title = said(r.output);
+        await new Promise((ok) => setTimeout(ok, 5000));
+        r = await api('/api/fill');
+      }
+      b.textContent = said(r.output) || 'Done';
+      setTimeout(shelf, 6000); // the rebuilt playlist has a new id and song count
+    } catch (err) { b.textContent = err.message; b.disabled = false; }
+  });
+  return b;
+}
+
 function card(p, navidrome) {
   const img = el('img', { className: 'cover', alt: '', loading: 'lazy', src: `/api/cover?id=${encodeURIComponent(p.cover || `pl-${p.id}`)}` });
   img.addEventListener('error', () => img.replaceWith(el('div', { className: 'cover' })), { once: true });
@@ -492,7 +514,7 @@ function card(p, navidrome) {
     el('summary', {}, img, el('div', {},
       el('div', { className: 'when', textContent: p.when }),
       el('div', { className: 'meta' }, el('span', { textContent: `${p.songs} songs` }), el('span', { textContent: hms(p.duration) })),
-      el('div', { className: 'acts' }, el('a', { className: 'link', href: `${navidrome}/app/#/playlist/${p.id}/show`, target: '_blank', rel: 'noopener', textContent: 'Open in Navidrome' })))),
+      el('div', { className: 'acts' }, el('a', { className: 'link', href: `${navidrome}/app/#/playlist/${p.id}/show`, target: '_blank', rel: 'noopener', textContent: 'Open in Navidrome' }), p.fill ? fillBtn(p) : '')),
     list);
   details.addEventListener('toggle', async () => {
     if (!details.open || list.childElementCount) return;

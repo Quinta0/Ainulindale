@@ -19,7 +19,7 @@ Because every step checks state first, the tick can run as often as you like
 and after any restart without ever producing duplicates.
 
 Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|monthly|fresh|deepcuts|bridges|echoes]
-                    | radio <navidrome song id> [... up to 5]
+                    | radio <navidrome song id> [... up to 5] | fill <playlist name>
 """
 
 from __future__ import annotations
@@ -1048,7 +1048,7 @@ def make_radio(ids: list[str]) -> int:
     try:
         rc = run_explo(f"--playlist={pid}")  # replaces an earlier radio of the same name
         if rc == 0:
-            rescue(pid, name, tracks)
+            rescue(name, tracks, pid.title(), f"--playlist={pid}")
     finally:
         unregister_custom_playlist(pid)
     if rc != 0:
@@ -1263,18 +1263,59 @@ def missing_tracks(name: str, tracks: list[dict]) -> list[dict]:
     return [t for t in tracks if title_key(t["title"]) not in have]
 
 
-def rescue(pid: str, name: str, tracks: list[dict]) -> None:
-    """After Explo: fetch what is missing from the playlist, then let Explo build it again with it."""
+def rescue(name: str, tracks: list[dict], folder: str, *explo: str) -> int:
+    """After Explo: fetch what is missing from the playlist into its folder, then let Explo build it again."""
     if not (RESCUE_MIN and USES_SLSKD and SLSKD_URL and SLSKD_API_KEY and navidrome()):
-        return
+        return 0
     try:
-        got = fetch_missing(missing_tracks(name, tracks), os.path.join(DATA_DIR, pid.title()))
+        got = fetch_missing(missing_tracks(name, tracks), os.path.join(DATA_DIR, folder))
     except Exception as e:  # noqa: BLE001 - the playlist Explo made stands; this only adds to it
         log(f"rescue: stopped ({type(e).__name__}: {e})")
-        return
+        return 0
     if got:
         log(f"rescue: {got} more tracks for {name}, rebuilding the playlist")
-        run_explo(f"--playlist={pid}", "--download-mode=skip")
+        if "--replace-playlist=false" in explo:
+            delete_playlist_named(name)
+        run_explo(*explo, "--download-mode=skip")
+    return got
+
+
+MIX_NAME = re.compile(r"^Discovery-(\w+)-(\d{4})-[A-Za-z]+(\d{1,3})$")
+
+
+def fillable(name: str) -> bool:
+    """A mix whose track list Explo still keeps (until it is pruned), or the ListenBrainz week now running.
+    Radios forget theirs once made: make the radio again instead."""
+    m = MIX_NAME.match(name)
+    if m:
+        return os.path.exists(os.path.join(CONFIG_DIR, "cache", f"custom-{m[1].lower()}-{m[2]}-{int(m[3])}.json"))
+    return name == lb_playlist_name() and bool(load_state()["listenbrainz"].get("imported_mbid"))
+
+
+def fill(name: str) -> int:
+    """`fill <playlist name>`: the rescue, for a playlist made earlier."""
+    if not fillable(name):
+        log(f"fill: {name} cannot be filled (pruned, a radio, or an older ListenBrainz week)")
+        return 2
+    if not slskd_ready():
+        return 75
+    m = MIX_NAME.match(name)
+    if not m:
+        mbid = load_state()["listenbrainz"]["imported_mbid"]
+        pl = http_json(f"https://api.listenbrainz.org/1/playlist/{mbid}", timeout=30)["playlist"]
+        tracks = [{"title": t.get("title", ""), "artist": t.get("creator", ""), "release": t.get("album", "")}
+                  for t in pl.get("track", [])]
+        rescue(name, tracks, name, "--playlist=weekly-exploration", "--replace-playlist=false")
+        return 0
+    pid = f"custom-{m[1].lower()}-{m[2]}-{int(m[3])}"
+    with open(os.path.join(CONFIG_DIR, "cache", f"{pid}.json"), encoding="utf-8") as f:
+        tracks = json.load(f)["tracks"]
+    if rescue(name, tracks, pid.title(), f"--playlist={pid}") and m[1].lower() in PRESETS:
+        for p in navidrome().playlists():  # the rebuilt playlist lost its comment
+            if p["name"] == name:
+                navidrome().call("updatePlaylist", playlistId=p["id"], comment=playlist_comment(PRESETS[m[1].lower()], tracks))
+    log(f"fill: {name} done")
+    return 0
 
 
 def fetch_missing(missing: list[dict], dest: str) -> int:
@@ -1664,7 +1705,7 @@ def step_mix(state: dict, mix: Mix) -> str:
     if rc != 0:
         log(f"Explo exited with code {rc} on {name}")
         return "failed"
-    rescue(pid, name, tracks)
+    rescue(name, tracks, pid.title(), f"--playlist={pid}")
     remember_picks(tracks)
     remember_why(name, tracks)
     nd = navidrome()
@@ -1730,7 +1771,7 @@ def main() -> int:
                 print(f"    why: {t['_why']}")
             last = t.get("_why")
         return 0
-    if cmd not in ("run", "prune", "radio"):
+    if cmd not in ("run", "prune", "radio", "fill"):
         print(__doc__)
         return 2
 
@@ -1739,13 +1780,15 @@ def main() -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            log("another run is still in progress, " + ("try again when it is done" if cmd == "radio" else "skipping"))
-            return 75 if cmd == "radio" else 0
+            log("another run is still in progress, " + ("try again when it is done" if cmd in ("radio", "fill") else "skipping"))
+            return 75 if cmd in ("radio", "fill") else 0
         if cmd == "prune":
             prune(dry="--dry-run" in sys.argv)
             return 0
         if cmd == "radio":
             return make_radio(sys.argv[2:])
+        if cmd == "fill":
+            return fill(" ".join(sys.argv[2:]))
         return tick()
 
 

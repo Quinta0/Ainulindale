@@ -78,7 +78,7 @@ def playlists() -> dict:
             "created": p.get("created", ""), "cover": p.get("coverArt", "")} for p in (nd.playlists() if nd else [])]
     return {"navidrome": d.NAVIDROME_URL, "lb": bool(d.LB_USER),
             "mixes": {m.name: m.tracks for m in d.configured_mixes()},
-            "playlists": [p for p in pls if any(rx.match(p["name"]) for rx in fams)],
+            "playlists": [{**p, "fill": d.fillable(p["name"])} for p in pls if any(rx.match(p["name"]) for rx in fams)],
             "radios": sorted((p for p in pls if p["name"].startswith("Radio: ")), key=lambda p: p["created"], reverse=True)}
 
 
@@ -119,6 +119,10 @@ def mix_preview(mix: str, start: bool) -> dict:
 
 def radio(ids: list[str] | None = None) -> dict:
     return job("radio", ["radio", *(ids or [])], ids is not None, "")
+
+
+def fill(name: str | None = None) -> dict:
+    return job("fill", ["fill", name or ""], name is not None, "")
 
 
 def library_search(q: str) -> list:
@@ -324,6 +328,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, library_search(q.get("q", [""])[0].strip()[:200]))
             if url.path == "/api/radio":
                 return self.send(200, radio())
+            if url.path == "/api/fill":
+                return self.send(200, fill())
             if url.path == "/api/playlist":
                 return self.send(200, playlist_tracks(q["id"][0]))
             if url.path == "/api/cover":  # proxied so the Navidrome login never reaches the browser
@@ -370,6 +376,13 @@ class Handler(BaseHTTPRequestHandler):
                 if radio()["running"] or tick_running():
                     return self.send(409, {"error": "a tick or another radio is running, try again when it is done"})
                 return self.send(202, radio(ids))
+            if self.path == "/api/fill":
+                name = str(self.body().get("name", ""))
+                if not d.fillable(name):
+                    return self.send(400, {"error": "this playlist cannot be filled"})
+                if fill()["running"] or radio()["running"] or tick_running():
+                    return self.send(409, {"error": "a tick, a radio or another fill is running, try again when it is done"})
+                return self.send(202, fill(name))
             if self.path == "/api/search":
                 text = str(self.body().get("q", "")).strip()[:200]
                 if len(text) < 3:

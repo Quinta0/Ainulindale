@@ -345,4 +345,10 @@ d.sk, d.SLSKD_DIR, d.time.sleep = fake_sk, sl, lambda s: None
 assert d.fetch_missing([track], out) == 1
 assert [u for u, _ in posted] == ["both", "mp3"], posted
 assert os.listdir(out) == ["Covet - Howl.mp3"] and not os.path.exists(os.path.join(sl, "mp3"))
+
+# fill: a mix while Explo keeps its track list; never a radio or an older ListenBrainz week
+os.makedirs(os.path.join(d.CONFIG_DIR, "cache"), exist_ok=True)
+open(os.path.join(d.CONFIG_DIR, "cache", "custom-weekly-2026-50.json"), "w").write('{"tracks": []}')
+assert d.fillable("Discovery-Weekly-2026-Week50") and not d.fillable("Discovery-Weekly-2026-Week49")
+assert not d.fillable("Radio: Howl") and not d.fillable("Weekly-Exploration-2020-Week1")
 print("ok")

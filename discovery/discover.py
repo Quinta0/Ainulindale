@@ -45,6 +45,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 # --------------------------------------------------------------------------
@@ -1046,6 +1047,8 @@ def make_radio(ids: list[str]) -> int:
     register_custom_playlist(pid, name, tracks)
     try:
         rc = run_explo(f"--playlist={pid}")  # replaces an earlier radio of the same name
+        if rc == 0:
+            rescue(pid, name, tracks)
     finally:
         unregister_custom_playlist(pid)
     if rc != 0:
@@ -1203,6 +1206,157 @@ def run_explo(*flags: str) -> int:
     except OSError as e:
         log(f"could not start Explo: {e}")
         return 127
+
+
+# --------------------------------------------------------------------------
+# Rescue: Explo drops a track when its one peer refuses; try every other peer, then the other formats
+# --------------------------------------------------------------------------
+
+EXTENSIONS = [e.strip().lower() for e in env("EXTENSIONS", "flac,wav,mp3").split(",") if e.strip()]
+LOSSLESS = {"flac", "wav", "aiff", "ape"}
+MIN_BITRATE = env_int("MIN_BITRATE", 320)
+FILTER_WORDS = [w.strip().lower() for w in env("FILTER_LIST", "live,remix,instrumental,extended,clean,acapella")
+                .split(",") if w.strip()]
+RESCUE_MIN = env_int("RESCUE_MINUTES", 45)  # 0 turns the rescue off
+STALL_S = 600  # a peer that sends nothing for this long is dropped for the next one
+GAVE_UP = re.compile(r"Rejected|Errored|TimedOut|Cancelled")
+
+
+def sk(path: str, method: str = "GET", body=None, timeout: int = 15):
+    """slskd API call with a JSON body (http_json only sends empty bodies)."""
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(f"{SLSKD_URL}/api/v0/{path}", method=method, data=data, headers={
+        "X-API-Key": SLSKD_API_KEY, "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def candidates(track: dict, responses: list[dict]) -> list[dict]:
+    """Every peer's best file of this track that passes Explo's filters: each format in EXTENSIONS order
+    from every peer before the next format, then a free slot, a short queue, speed."""
+    alnum = lambda s: re.sub(r"\W+", "", (s or "").lower())  # noqa: E731
+    title, artist, album = title_key(track["title"]), alnum(track["artist"]), alnum(track.get("release"))
+    best: dict[str, dict] = {}
+    for r in responses:
+        for f in r.get("files", []):
+            ext, name = f["filename"].rsplit(".", 1)[-1].lower(), f["filename"].lower()
+            if ext not in EXTENSIONS or not title or title not in alnum(name) \
+                    or not ((artist and artist in alnum(name)) or (album and album in alnum(name))):
+                continue
+            if ext not in LOSSLESS and 0 < (f.get("bitRate") or 0) < MIN_BITRATE:
+                continue
+            if any(re.search(rf"\b{re.escape(w)}\b", name) and w not in track["title"].lower() for w in FILTER_WORDS):
+                continue
+            c = {"user": r["username"], "filename": f["filename"], "size": f.get("size", 0),
+                 "rank": (EXTENSIONS.index(ext), -(f.get("bitRate") or 0) if ext not in LOSSLESS else 0,
+                          not r.get("hasFreeUploadSlot"), r.get("queueLength", 0), -r.get("uploadSpeed", 0))}
+            if c["user"] not in best or c["rank"] < best[c["user"]]["rank"]:
+                best[c["user"]] = c  # one file per peer: a peer that refuses one refuses them all
+    return sorted(best.values(), key=lambda c: c["rank"])
+
+
+def missing_tracks(name: str, tracks: list[dict]) -> list[dict]:
+    nd = navidrome()
+    have = {title_key(e.get("title", "")) for p in nd.playlists() if p["name"] == name
+            for e in nd.playlist_entries(p["id"])}
+    return [t for t in tracks if title_key(t["title"]) not in have]
+
+
+def rescue(pid: str, name: str, tracks: list[dict]) -> None:
+    """After Explo: fetch what is missing from the playlist, then let Explo build it again with it."""
+    if not (RESCUE_MIN and USES_SLSKD and SLSKD_URL and SLSKD_API_KEY and navidrome()):
+        return
+    try:
+        got = fetch_missing(missing_tracks(name, tracks), os.path.join(DATA_DIR, pid.title()))
+    except Exception as e:  # noqa: BLE001 - the playlist Explo made stands; this only adds to it
+        log(f"rescue: stopped ({type(e).__name__}: {e})")
+        return
+    if got:
+        log(f"rescue: {got} more tracks for {name}, rebuilding the playlist")
+        run_explo(f"--playlist={pid}", "--download-mode=skip")
+
+
+def fetch_missing(missing: list[dict], dest: str) -> int:
+    lines: dict[str, list[dict]] = {}
+    for t in missing:
+        sid = str(uuid.uuid4())
+        sk("searches", "POST", {"id": sid, "searchText": f"{t['artist']} {re.sub(r'[(\[].*?[)\]]', '', t['title'])}"})
+        for _ in range(30):
+            time.sleep(4)
+            if sk(f"searches/{sid}").get("isComplete"):
+                break
+        line = candidates(t, sk(f"searches/{sid}/responses") or [])
+        try:
+            sk(f"searches/{sid}", "DELETE")
+        except OSError:
+            pass
+        if line:
+            lines[f"{t['artist']} - {t['title']}"] = line
+    log(f"rescue: {len(missing)} tracks missing, {len(lines)} found on Soulseek")
+
+    active: dict[str, list] = {}  # track -> [file, when it last moved, bytes so far]
+
+    def start(key: str) -> None:
+        while lines[key]:
+            c = lines[key].pop(0)
+            try:
+                sk(f"transfers/downloads/{urllib.parse.quote(c['user'], safe='')}", "POST",
+                   [{"filename": c["filename"], "size": int(c["size"])}], timeout=60)
+            except OSError:
+                continue  # offline: next
+            active[key] = [c, time.time(), 0]
+            return
+        log(f"rescue: no peer or format left for {key}")
+
+    for key in lines:
+        start(key)
+    done, deadline = [], time.time() + RESCUE_MIN * 60
+    while active and time.time() < deadline:
+        time.sleep(20)
+        now = time.time()
+        queue = {(u["username"], f["filename"]): f for u in sk("transfers/downloads") or []
+                 for dr in u.get("directories", []) for f in dr.get("files", [])}
+        for key, a in list(active.items()):
+            c, since, sent = a
+            f = queue.get((c["user"], c["filename"]))
+            state = (f or {}).get("state", "")
+            if "Succeeded" in state:
+                done.append(c)
+                del active[key]
+            elif f and (f.get("bytesTransferred") or 0) > sent:
+                a[1:] = [now, f["bytesTransferred"]]
+            elif GAVE_UP.search(state) or now - since > (STALL_S if f else 60):
+                if f and not GAVE_UP.search(state):
+                    cancel(c["user"], f["id"])
+                log(f"rescue: {c['user']} did not send {key}, trying the next peer")
+                del active[key]
+                start(key)
+    for c, *_ in active.values():  # out of time
+        f = queue.get((c["user"], c["filename"]))
+        if f:
+            cancel(c["user"], f["id"])
+
+    os.makedirs(dest, exist_ok=True)
+    for c in done:  # slskd saves into <its folder>/<the peer's folder name>/<file>
+        parts = c["filename"].replace("\\", "/").split("/")
+        src = os.path.join(SLSKD_DIR, *parts[-2:])
+        try:
+            shutil.move(src, os.path.join(dest, parts[-1]))
+            if not os.listdir(os.path.dirname(src)):
+                os.rmdir(os.path.dirname(src))
+        except OSError as e:
+            log(f"rescue: could not move {src}: {e}")
+            done.remove(c)
+    return len(done)
+
+
+def cancel(user: str, fid: str) -> None:
+    for q in ("", "?remove=true"):
+        try:
+            sk(f"transfers/downloads/{urllib.parse.quote(user, safe='')}/{fid}{q}", "DELETE")
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -1510,6 +1664,7 @@ def step_mix(state: dict, mix: Mix) -> str:
     if rc != 0:
         log(f"Explo exited with code {rc} on {name}")
         return "failed"
+    rescue(pid, name, tracks)
     remember_picks(tracks)
     remember_why(name, tracks)
     nd = navidrome()

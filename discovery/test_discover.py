@@ -303,4 +303,46 @@ keep = ["Closer", "Closer (Original Mix)", "Closer (Remastered 2011)", "Introspe
 assert all(d.is_junk({"recording_name": n}) for n in junk), [n for n in junk if not d.is_junk({"recording_name": n})]
 assert not any(d.is_junk({"recording_name": n}) for n in keep), [n for n in keep if d.is_junk({"recording_name": n})]
 assert d.is_junk({"recording_name": "x", "length": 40_000}) and not d.is_junk({"recording_name": "x", "length": 200_000})
+
+# rescue: every peer's flac before any mp3; low bitrates, other songs and live takes never; one file per peer
+track = {"title": "Howl (Remastered)", "artist": "Covet", "release": "Effloresce"}
+peer = lambda u, *fs, free=True: {"username": u, "hasFreeUploadSlot": free, "queueLength": 0, "uploadSpeed": 1,  # noqa: E731
+                                  "files": [{"filename": f"M\\{u}\\{n}", "size": 9, "bitRate": b} for n, b in fs]}
+responses = [peer("mp3", ("Covet - Howl.mp3", 320)), peer("slow", ("Covet - Howl.flac", None), free=False),
+             peer("low", ("Covet - Howl.mp3", 128)), peer("live", ("Covet - Howl (Live).flac", None)),
+             peer("other", ("Covet - Falkor.flac", None)), peer("noartist", ("Howl.flac", None)),
+             peer("both", ("Covet - Howl.mp3", 320), ("Effloresce\\06 Howl.flac", None))]
+assert [c["user"] for c in d.candidates(track, responses)] == ["both", "slow", "mp3"]
+assert d.candidates(track, responses)[0]["filename"].endswith(".flac")
+
+# both refuses, slow is offline, mp3 sends it: the file ends up in the playlist's folder
+import urllib.parse  # noqa: E402
+sl, out = tempfile.mkdtemp(), os.path.join(tempfile.mkdtemp(), "Custom-Radio-1")
+os.makedirs(os.path.join(sl, "mp3"))
+posted = []
+STATES = {"both": "Completed, Rejected", "mp3": "Completed, Succeeded"}
+
+
+def fake_sk(path, method="GET", body=None, timeout=15):
+    if path == "transfers/downloads":
+        if posted[-1][0] == "mp3":
+            open(os.path.join(sl, "mp3", "Covet - Howl.mp3"), "w").close()
+        return [{"username": u, "directories": [{"files": [{"id": "1", "filename": f, "state": STATES[u]}]}]}
+                for u, f in posted]
+    if path.startswith("transfers/downloads/") and method == "POST":
+        user = urllib.parse.unquote(path.rsplit("/", 1)[1])
+        if user == "slow":
+            raise OSError("offline")
+        posted.append((user, body[0]["filename"]))
+        return None
+    if path.endswith("/responses"):
+        return [peer("mp3", ("Covet - Howl.mp3", 320)), peer("both", ("Covet - Howl.flac", None)),
+                peer("slow", ("Covet - Howl.flac", None))]
+    return {"isComplete": True}
+
+
+d.sk, d.SLSKD_DIR, d.time.sleep = fake_sk, sl, lambda s: None
+assert d.fetch_missing([track], out) == 1
+assert [u for u, _ in posted] == ["both", "mp3"], posted
+assert os.listdir(out) == ["Covet - Howl.mp3"] and not os.path.exists(os.path.join(sl, "mp3"))
 print("ok")

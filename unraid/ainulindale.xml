@@ -59,5 +59,6 @@
   <Config Name="Firewall outbound subnets" Target="FIREWALL_OUTBOUND_SUBNETS" Default="" Mode="" Description="Only if the Navidrome URL is a hostname, e.g. 192.168.1.0/24" Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Prune files" Target="PRUNE_FILES" Default="true" Mode="" Description="false removes old playlists but keeps files" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
   <Config Name="Require slskd" Target="REQUIRE_SLSKD" Default="true" Mode="" Description="Skip a run instead of filling it from YouTube when slskd is down" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="Rescue minutes" Target="RESCUE_MINUTES" Default="45" Mode="" Description="After Explo, how long to keep retrying missing playlist tracks from other peers, then other formats (0 = off)" Type="Variable" Display="advanced" Required="false" Mask="false">45</Config>
   <Config Name="YouTube API key" Target="YOUTUBE_API_KEY" Default="" Mode="" Description="Optional: Explo's YouTube fallback, when a track is not on Soulseek" Type="Variable" Display="always" Required="false" Mask="true"></Config>
 </Container>

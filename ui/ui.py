@@ -35,20 +35,13 @@ LOG_FILE = "/config/logs/discovery.log"
 JOB_FILE = "/run/ainulindale.job"
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")
 AUDIO = {e.lstrip(".") for e in d.AUDIO_EXT}
-LOSSLESS = {"flac", "wav", "aiff", "ape"}
+LOSSLESS = d.LOSSLESS
 FAILED = re.compile(r"Rejected|Errored|TimedOut")  # not Cancelled: that one was you
 
 slskd = d.Slskd(d.SLSKD_URL, d.SLSKD_API_KEY)
 
 
-def sk(path: str, method: str = "GET", body=None, timeout: int = 15):
-    """slskd API call with a JSON body (http_json only sends empty bodies)."""
-    data = None if body is None else json.dumps(body).encode()
-    req = d.urllib.request.Request(f"{d.SLSKD_URL}/api/v0/{path}", method=method, data=data, headers={
-        "X-API-Key": d.SLSKD_API_KEY, "Content-Type": "application/json", "Accept": "application/json"})
-    with d.urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    return json.loads(raw) if raw.strip() else None
+sk = d.sk
 
 
 def tick_running() -> bool:

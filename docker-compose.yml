@@ -63,6 +63,7 @@ services:
       DOWNLOAD_SERVICES: ${DOWNLOAD_SERVICES:-slskd,youtube}
       SLSKD_MIGRATE_DOWNLOADS: "true"
       REQUIRE_SLSKD: ${REQUIRE_SLSKD:-true}
+      RESCUE_MINUTES: ${RESCUE_MINUTES:-45} # retry what Explo missed from other peers and formats; 0 = off
       EXTENSIONS: ${EXTENSIONS:-flac,wav,mp3}
       MIN_BITRATE: ${MIN_BITRATE:-320}
       MIN_BIT_DEPTH: ${MIN_BIT_DEPTH:-16}

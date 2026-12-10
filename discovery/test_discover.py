@@ -64,6 +64,10 @@ def fake_cached(url, ttl, **p):
         names = ["A", "B"] if p["range"] != "all_time" else ["A", "B", "K"]
         return {"payload": {"artists": [{"artist_mbid": n, "artist_name": f"n{n}", "listen_count": 10}
                                         for n in names] if p.get("offset", 0) == 0 else []}}
+    if url == f"{d.MB_API}/artist":  # name search: "Untagged" has one sure match, "Twin" two, others none
+        hits = {'"Untagged"': [("A", "Untagged alias", 100), ("Q", "Untagged", 90)],
+                '"Twin"': [("A", "Twin X", 100), ("B", "Twin Y", 100)]}.get(p["query"], [])
+        return {"artists": [{"id": i, "name": n, "score": sc} for i, n, sc in hits]}
     if url == d.LB_SIMILAR_REC:
         return SIMILAR_SONGS.get(p["recording_mbids"], [])
     if url == d.LB_SIMILAR:
@@ -270,6 +274,11 @@ assert radio[2]["artist"] == "nA" and radio[2]["title"] != "A-song0"
 assert {t["artist"] for t in radio[3:]} == {"nC", "nD", "nK"} and len(radio) == 6, radio
 assert {t["_why"] for t in radio[3:]} == {"nA → nC", "nA → nD", "nA → nK"}
 assert d.radio_name(picked) == "Radio: A-song0 + 1"
+# files without MBID tags: MusicBrainz finds the artist by name, only when it is sure
+assert d.mb_artist_id("Untagged") == "A" and d.mb_artist_id("Twin") == "" and d.mb_artist_id("") == ""
+radio = d.build_radio([{"title": "U-song", "artist": "Untagged", "artistId": "nd-none"}], 3, random.Random(1))
+assert [t["_why"] for t in radio[:2]] == ["your pick", "more from Untagged"] and len(radio) == 3, radio
+assert radio[1]["artist"] == "nA" and radio[2]["_why"].startswith("Untagged → "), radio
 
 # with recording ids: similar songs first, taking turns between your songs, at most 2 per artist (one of
 # x1-x3 is left out); the one slot left is filled the artist way

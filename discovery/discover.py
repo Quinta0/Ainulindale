@@ -485,6 +485,18 @@ def album_tracks(release_mbid: str) -> list[dict]:
     return [t for m in rel.get("media", []) for t in m.get("tracks", [])]
 
 
+def mb_artist_id(name: str) -> str:
+    """MusicBrainz's id for an artist name, for files tagged without one: only a certain match (score 100,
+    and the exact name when several reach it), never a guess."""
+    if not name:
+        return ""
+    q = '"' + re.sub(r'(["\\])', r"\\\1", name) + '"'  # name, sort name and aliases
+    hits = [a for a in (cached(f"{MB_API}/artist", 90, query=q, fmt="json", limit=5) or {}).get("artists", [])
+            if a.get("score") == 100]
+    exact = [a for a in hits if name_key(a.get("name", "")) == name_key(name)]
+    return (exact or hits)[0]["id"] if len(exact) == 1 or len(hits) == 1 else ""
+
+
 def artist_tags(mbid: str) -> set[str]:
     a = cached(f"{MB_API}/artist/{mbid}", 90, inc="tags+genres", fmt="json") or {}
     return {t["name"].lower() for t in a.get("tags", []) + a.get("genres", []) if t.get("name")}
@@ -969,10 +981,14 @@ def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | N
             m = nd.call("getArtist", id=s["artistId"]).get("artist", {}).get("musicBrainzId") if nd else None
         except (HttpError, KeyError):
             m = None
+        try:
+            m = m or mb_artist_id(s.get("artist", ""))
+        except HttpError as e:
+            log(f"radio: MusicBrainz search for {s.get('artist')} failed: {e}")
         if m:
             seeds[m], label[m] = 1.0, s.get("artist", "")
         else:
-            log(f"radio: Navidrome has no MusicBrainz id for {s.get('artist')}; tag your files to walk from them")
+            log(f"radio: no MusicBrainz id for {s.get('artist')} in Navidrome or by name; tag your files to walk from them")
 
     rows = []  # per song, its similar songs drawn by score, so a remake is not the same list
     for s in songs:

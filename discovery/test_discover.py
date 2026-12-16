@@ -351,9 +351,41 @@ def fake_sk(path, method="GET", body=None, timeout=15):
 
 
 d.sk, d.SLSKD_DIR, d.time.sleep = fake_sk, sl, lambda s: None
+real_corrupt, d.corrupt = d.corrupt, lambda p: ""
 assert d.fetch_missing([track], out) == 1
 assert [u for u, _ in posted] == ["both", "mp3"], posted
 assert os.listdir(out) == ["Covet - Howl.mp3"] and not os.path.exists(os.path.join(sl, "mp3"))
+
+# a damaged copy is dropped for the next peer
+posted.clear(); out2 = tempfile.mkdtemp()
+for u in ("both", "mp3"):
+    os.makedirs(os.path.join(sl, u), exist_ok=True)
+open(os.path.join(sl, "both", "Covet - Howl.flac"), "w").close()
+d.corrupt = lambda p: "bad frame" if p.endswith(".flac") else ""
+STATES["both"], keep = "Completed, Succeeded", STATES["both"]
+assert d.fetch_missing([track], out2) == 1 and os.listdir(out2) == ["Covet - Howl.mp3"]
+assert not os.path.exists(os.path.join(sl, "both", "Covet - Howl.flac"))
+STATES["both"], d.corrupt = keep, real_corrupt
+
+# queries: Soulseek's word split, version stripped, artist wildcarded, album last
+assert d.queries({"artist": "Sgt. Pepper's", "title": "Song - 2009 Remaster (Live)", "release": "Rev"}) == [
+    "Sgt Pepper s Song 2009 Remaster", "Sgt Pepper s Song", "*gt *epper s Song 2009 Remaster", "Rev Song 2009 Remaster"]
+
+# corrupt: a clean FLAC passes, one with garbage in the middle is caught (only where ffmpeg is installed)
+if d.shutil.which("ffmpeg"):
+    f = os.path.join(tempfile.mkdtemp(), "t.flac")
+    d.subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=5", f], check=True)
+    assert d.corrupt(f) == ""
+    raw = bytearray(open(f, "rb").read()); raw[len(raw) // 2:len(raw) // 2 + 2000] = os.urandom(2000)
+    open(f, "wb").write(raw)
+    assert d.corrupt(f), "damaged FLAC passed"
+    # fake lossless: noise kept whole passes, the same noise through a 320 kbps MP3 is caught
+    tmp = tempfile.mkdtemp()
+    real, mp3, fake = (os.path.join(tmp, n) for n in ("real.flac", "x.mp3", "fake.flac"))
+    for cmd in (["-f", "lavfi", "-i", "anoisesrc=d=10:c=pink:a=0.3", "-ar", "44100", real],
+                ["-i", real, "-b:a", "320k", mp3], ["-i", mp3, fake]):
+        d.subprocess.run(["ffmpeg", "-v", "error", *cmd], check=True)
+    assert not d.fake_lossless(real) and d.fake_lossless(fake)
 
 # fill: a mix while Explo keeps its track list; never a radio or an older ListenBrainz week
 os.makedirs(os.path.join(d.CONFIG_DIR, "cache"), exist_ok=True)

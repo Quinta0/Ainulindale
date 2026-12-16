@@ -25,6 +25,7 @@ Usage:  discover.py run | status | prune [--dry-run] | preview [daily|weekly|mon
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime as dt
 import fcntl
 import functools
@@ -1233,6 +1234,7 @@ LOSSLESS = {"flac", "wav", "aiff", "ape"}
 MIN_BITRATE = env_int("MIN_BITRATE", 320)
 FILTER_WORDS = [w.strip().lower() for w in env("FILTER_LIST", "live,remix,instrumental,extended,clean,acapella")
                 .split(",") if w.strip()]
+LOSSLESS_CLIFF_DB = env_int("LOSSLESS_CLIFF_DB", 30)  # see fake_lossless; 0 turns the check off
 RESCUE_MIN = env_int("RESCUE_MINUTES", 45)  # 0 turns the rescue off
 STALL_S = 600  # a peer that sends nothing for this long is dropped for the next one
 GAVE_UP = re.compile(r"Rejected|Errored|TimedOut|Cancelled")
@@ -1334,20 +1336,90 @@ def fill(name: str) -> int:
     return 0
 
 
+def sk_words(s: str) -> str:
+    """Soulseek splits paths into words at anything but a letter or digit: "Pepper's" is found as "Pepper s"."""
+    return re.sub(r"[^\w]+|_", " ", s or "").strip()
+
+
+def wildcard(words: str) -> str:
+    return " ".join(f"*{w[1:]}" if len(w) > 2 and not w.startswith("*") else w for w in words.split())
+
+
+def queries(t: dict) -> list[str]:
+    """Plain first; then the title without its version, the artist wildcarded (the server drops some artist
+    names from searches: "*eezer" gets past it), the album instead of the artist."""
+    artist, title = sk_words(t["artist"]), sk_words(re.sub(r"[(\[].*?[)\]]", "", t["title"]))
+    short = sk_words(re.sub(r"\s+[-–—]\s+.*$", "", re.sub(r"[(\[].*?[)\]]", "", t["title"])))
+    wild = wildcard(artist)
+    album = sk_words(t.get("release") or "")
+    return list(dict.fromkeys(q for q in (f"{artist} {title}", f"{artist} {short}", f"{wild} {title}",
+                                           album and f"{album} {title}") if q and q.split()))
+
+
+def search(text: str) -> list[dict]:
+    sid = str(uuid.uuid4())
+    sk("searches", "POST", {"id": sid, "searchText": text})
+    for _ in range(30):
+        time.sleep(4)
+        if sk(f"searches/{sid}").get("isComplete"):
+            break
+    responses = sk(f"searches/{sid}/responses") or []
+    try:
+        sk(f"searches/{sid}", "DELETE")
+    except OSError:
+        pass
+    return responses
+
+
+def corrupt(path: str) -> str:
+    """A Soulseek file has no checksum: a copy damaged at the sharer arrives whole. The decoder checks every
+    frame's CRC; anything on stderr is the reason. No ffmpeg or no file is no verdict."""
+    try:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-err_detect", "crccheck", "-i", path,
+                            "-map", "0:a", "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return r.stderr.strip().splitlines()[0][:200] if r.stderr.strip() else ""
+
+
+def rms_db(path: str, *filters: str) -> float | None:
+    af = ",".join([*filters, "astats=measure_perchannel=none:measure_overall=RMS_level"])
+    try:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-t", "120", "-i", path, "-map", "0:a",
+                            "-af", af, "-f", "null", "-"], capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.findall(r"RMS level dB:\s*(-?[\d.]+|-inf)", r.stderr)
+    return float(m[-1]) if m else None
+
+
+def fake_lossless(path: str) -> bool:
+    """A lossless file made from an MP3 keeps the MP3's lowpass (16-20 kHz, by bitrate): the band above
+    20.5 kHz falls off a cliff next to the band above 16 kHz, where a real recording slopes down gently."""
+    # ponytail: band levels, not a spectrogram; a real master brickwalled at 20 kHz is thrown away too.
+    # LOSSLESS_CLIFF_DB raises the bar or (0) turns it off
+    if not LOSSLESS_CLIFF_DB:
+        return False
+    band = lambda hz: rms_db(path, *[f"highpass=f={hz}:poles=2"] * 4)  # noqa: E731
+    low = band(16000)
+    if low is None or low < -70:  # nothing up there to begin with (quiet, dark, mono speech): no verdict
+        return False
+    high = band(20500)
+    return high is not None and low - high > LOSSLESS_CLIFF_DB
+
+
+def slskd_path(c: dict) -> str:  # slskd saves into <its folder>/<the peer's folder name>/<file>
+    return os.path.join(SLSKD_DIR, *c["filename"].replace("\\", "/").split("/")[-2:])
+
+
 def fetch_missing(missing: list[dict], dest: str) -> int:
     lines: dict[str, list[dict]] = {}
     for t in missing:
-        sid = str(uuid.uuid4())
-        sk("searches", "POST", {"id": sid, "searchText": f"{t['artist']} {re.sub(r'[(\[].*?[)\]]', '', t['title'])}"})
-        for _ in range(30):
-            time.sleep(4)
-            if sk(f"searches/{sid}").get("isComplete"):
+        line: list[dict] = []
+        for q in queries(t):  # the next query only when this one found no one
+            line = candidates(t, search(q))
+            if line:
                 break
-        line = candidates(t, sk(f"searches/{sid}/responses") or [])
-        try:
-            sk(f"searches/{sid}", "DELETE")
-        except OSError:
-            pass
         if line:
             lines[f"{t['artist']} - {t['title']}"] = line
     log(f"rescue: {len(missing)} tracks missing, {len(lines)} found on Soulseek")
@@ -1379,8 +1451,17 @@ def fetch_missing(missing: list[dict], dest: str) -> int:
             f = queue.get((c["user"], c["filename"]))
             state = (f or {}).get("state", "")
             if "Succeeded" in state:
-                done.append(c)
                 del active[key]
+                lossless = c["filename"].rsplit(".", 1)[-1].lower() in LOSSLESS
+                if not (bad := corrupt(slskd_path(c))) and lossless and fake_lossless(slskd_path(c)):
+                    bad = "lossless made from a lossy file"
+                if bad:
+                    log(f"rescue: {c['user']}'s copy of {key} is damaged ({bad}), trying the next peer")
+                    with contextlib.suppress(OSError):
+                        os.remove(slskd_path(c))
+                    start(key)
+                else:
+                    done.append(c)
             elif f and (f.get("bytesTransferred") or 0) > sent:
                 a[1:] = [now, f["bytesTransferred"]]
             elif GAVE_UP.search(state) or now - since > (STALL_S if f else 60):
@@ -1395,11 +1476,10 @@ def fetch_missing(missing: list[dict], dest: str) -> int:
             cancel(c["user"], f["id"])
 
     os.makedirs(dest, exist_ok=True)
-    for c in done:  # slskd saves into <its folder>/<the peer's folder name>/<file>
-        parts = c["filename"].replace("\\", "/").split("/")
-        src = os.path.join(SLSKD_DIR, *parts[-2:])
+    for c in done:
+        src = slskd_path(c)
         try:
-            shutil.move(src, os.path.join(dest, parts[-1]))
+            shutil.move(src, os.path.join(dest, os.path.basename(src)))
             if not os.listdir(os.path.dirname(src)):
                 os.rmdir(os.path.dirname(src))
         except OSError as e:

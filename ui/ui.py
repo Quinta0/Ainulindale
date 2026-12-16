@@ -384,9 +384,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(409, {"error": "a tick, a radio or another fill is running, try again when it is done"})
                 return self.send(202, fill(name))
             if self.path == "/api/search":
-                text = str(self.body().get("q", "")).strip()[:200]
+                b = self.body()
+                text = d.sk_words(str(b.get("q", ""))[:200])  # Soulseek's own word split: "Pepper's" is "Pepper s"
                 if len(text) < 3:
                     return self.send(400, {"error": "type at least 3 characters"})
+                if b.get("wild"):
+                    text = d.wildcard(text)  # past names the server drops from searches
                 sid = str(uuid.uuid4())
                 sk("searches", "POST", {"id": sid, "searchText": text})
                 return self.send(201, {"id": sid})

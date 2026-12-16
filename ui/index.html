@@ -372,13 +372,18 @@ $('search-form').addEventListener('submit', async (ev) => {
   $('results').replaceChildren(); seen = new Set();
   $('search-btn').setAttribute('aria-busy', 'true');
   try {
-    const { id } = await api('/api/search', { method: 'POST', body: JSON.stringify({ q }) });
-    for (let i = 0; i < 40 && token === searchToken; i++) {
-      await new Promise((r) => setTimeout(r, 1500));
-      const res = await api(`/api/search?id=${id}`);
-      render(res.files, id);
-      line.textContent = `${res.files.length} audio files${res.done ? '' : ', still searching…'}`;
-      if (res.done) break;
+    for (const wild of [false, true]) {  // nothing at all: again with each word's first letter wildcarded
+      const { id } = await api('/api/search', { method: 'POST', body: JSON.stringify({ q, wild }) });
+      let res = { files: [] };
+      for (let i = 0; i < 40 && token === searchToken; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        res = await api(`/api/search?id=${id}`);
+        render(res.files, id);
+        line.textContent = `${res.files.length} audio files${res.done ? '' : ', still searching…'}`;
+        if (res.done) break;
+      }
+      if (res.files.length || token !== searchToken) break;
+      if (!wild) line.textContent = 'Nothing. Trying again past names the server filters…';
     }
   } catch (e) { alertLine(e.message); }
   finally { $('search-btn').removeAttribute('aria-busy'); }

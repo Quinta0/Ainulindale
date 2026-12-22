@@ -70,6 +70,13 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(env(name, str(default)))
+    except ValueError:
+        return default
+
+
 CONFIG_DIR = env("WEB_DATA_PATH", "/opt/explo/config")  # Explo reads its playlist cache from here
 DATA_DIR = env("DOWNLOAD_DIR", "/data")
 SLSKD_DIR = env("SLSKD_DIR", "/slskd")
@@ -89,6 +96,8 @@ DISCOVERY_MIXES = env("DISCOVERY_MIXES", "weekly")  # e.g. daily,weekly:40,month
 AVOID_TAGS = {t.strip().lower() for t in env("DISCOVERY_AVOID_TAGS").split(",") if t.strip()}
 PREFER_TAGS = {t.strip().lower() for t in env("DISCOVERY_PREFER_TAGS").split(",") if t.strip()}
 ARTIST_COOLDOWN_DAYS = env_int("DISCOVERY_ARTIST_COOLDOWN_DAYS", 90)  # a recommended artist rests this long
+
+POPULARITY_PENALTY = max(0.0, env_float("DISCOVERY_POPULARITY_PENALTY", 0.3))  # see similar_artists; 0 = off
 
 NAVIDROME_URL = env("SYSTEM_URL").rstrip("/")
 NAVIDROME_USER = env("SYSTEM_USERNAME")
@@ -123,23 +132,25 @@ class HttpError(Exception):
     pass
 
 
-def http_json(url, *, method="GET", headers=None, params=None, timeout=20, retries=2, allow_empty=False):
+def http_json(url, *, method="GET", headers=None, params=None, timeout=20, retries=2, allow_empty=False, body=None):
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params)}"
     hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if body is not None:
+        hdrs["Content-Type"] = "application/json"
     hdrs.update(headers or {})
     last = None
     for attempt in range(retries + 1):
         try:
-            data = b"" if method in ("PUT", "POST") else None
+            data = json.dumps(body).encode() if body is not None else b"" if method in ("PUT", "POST") else None
             req = urllib.request.Request(url, method=method, headers=hdrs, data=data)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read()
-            if not body.strip():
+                raw = resp.read()
+            if not raw.strip():
                 if allow_empty:
                     return None
                 raise HttpError("empty response")
-            return json.loads(body)
+            return json.loads(raw)
         except urllib.error.HTTPError as e:
             last = HttpError(f"HTTP {e.code} from {urllib.parse.urlsplit(url).netloc}")
             if e.code in (400, 401, 403, 404):
@@ -292,12 +303,13 @@ LB_SIMILAR_REC_ALGO = "session_based_days_7500_session_300_contribution_5_thresh
 
 
 class Mix:
-    def __init__(self, name, period, tracks, seed_range, seeds, hops, rank, albums):
+    def __init__(self, name, period, tracks, seed_range, seeds, hops, rank, albums, sharp=1.0):
         self.name, self.period, self.tracks = name, period, tracks
         self.seed_range, self.seeds = seed_range, seeds  # LB stats range, how many seed artists to draw
         self.hops = hops      # (min, max) distance from your seeds a pick may come from
         self.rank = rank      # slice of an artist's most played tracks to pick from: (0, 3) = the hits
         self.albums = albums  # whole albums added on top of the single tracks
+        self.sharp = sharp    # picks are drawn by score^sharp: 2 keeps to the best matches, 1 wanders
 
     def slot(self, d: dt.date | None = None) -> tuple[int, int, str]:
         d = d or dt.date.today()
@@ -314,8 +326,8 @@ class Mix:
 
 
 PRESETS = {
-    "daily": Mix("daily", "day", 15, "week", 8, (1, 1), (0, 3), 0),
-    "weekly": Mix("weekly", "week", 30, "month", 12, (1, 2), (0, 10), 1),
+    "daily": Mix("daily", "day", 15, "week", 8, (1, 1), (0, 3), 0, 2.0),
+    "weekly": Mix("weekly", "week", 30, "month", 12, (1, 2), (0, 10), 1, 1.5),
     "monthly": Mix("monthly", "month", 40, "half_yearly", 15, (2, 3), (3, 25), 2),
     # not discovery walks, built by build_fresh / build_deepcuts / build_bridges below
     "fresh": Mix("fresh", "week", 40, "all_time", 0, (0, 0), (0, 0), 0),           # new releases, whole
@@ -336,7 +348,7 @@ def configured_mixes() -> list[Mix]:
             continue
         p = PRESETS[name]
         out.append(Mix(p.name, p.period, int(n) if n.isdigit() else p.tracks, p.seed_range, p.seeds,
-                       p.hops, p.rank, p.albums))
+                       p.hops, p.rank, p.albums, p.sharp))
     return out
 
 
@@ -374,6 +386,7 @@ def db():
             PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS cache (url TEXT PRIMARY KEY, at REAL, body TEXT);
             CREATE TABLE IF NOT EXISTS picks (kind TEXT, id TEXT, at REAL, PRIMARY KEY (kind, id));
+            CREATE TABLE IF NOT EXISTS trials (artist TEXT, mix TEXT, root TEXT, at REAL, tracks INTEGER);
             CREATE TABLE IF NOT EXISTS why (playlist TEXT, title TEXT, why TEXT, at REAL, PRIMARY KEY (playlist, title));
         """)
         try:  # n = how many times it was picked; pre-2.2 databases lack it
@@ -398,16 +411,21 @@ def pace(url: str) -> None:
     _last_call[host] = time.monotonic()
 
 
-def cached(url: str, ttl_days: float, **params):
-    """GET with a SQLite cache. A stale copy beats nothing when the service is down."""
+def cached(url: str, ttl_days: float, body=None, **params):
+    """GET (POST with a body) with a SQLite cache. A stale copy beats nothing when the service is down."""
     key = f"{url}?{urllib.parse.urlencode(sorted(params.items()))}"
+    if body is not None:
+        key += "#" + hashlib.md5(json.dumps(body, sort_keys=True).encode()).hexdigest()
     row = db().execute("SELECT at, body FROM cache WHERE url = ?", (key,)).fetchone()
+    if row and row[1] == "null":  # ListenBrainz now and then answers nothing for something it knows
+        ttl_days = min(ttl_days, 1)
     if row and time.time() - row[0] < ttl_days * 86400:
         return json.loads(row[1])
     headers = {"Authorization": f"Token {LB_TOKEN}"} if LB_TOKEN and "listenbrainz.org" in url else {}
     pace(url)
     try:
-        data = http_json(url, params=params, headers=headers, timeout=30, allow_empty=True)
+        data = http_json(url, params=params, headers=headers, timeout=30, allow_empty=True, body=body,
+                         method="GET" if body is None else "POST")
     except HttpError:
         if row:
             return json.loads(row[1])
@@ -428,11 +446,30 @@ def lb_top_artists(rng_name: str, count: int = 100, offset: int = 0) -> list[dic
     return (data or {}).get("payload", {}).get("artists", [])
 
 
+def popularity(mbids: list[str]) -> dict[str, int]:
+    """Listens per artist on all of ListenBrainz. Empty when it does not answer: then nothing is corrected."""
+    if not (POPULARITY_PENALTY and mbids):
+        return {}
+    try:
+        rows = cached(f"{LB_API}/popularity/artist", 30, body={"artist_mbids": sorted(mbids)}) or []
+    except HttpError as e:
+        log(f"discovery: no artist popularity ({e}); famous artists are not held back this time")
+        return {}
+    return {r["artist_mbid"]: r["total_listen_count"] for r in rows if r.get("total_listen_count")}
+
+
 def similar_artists(mbid: str, limit: int = 40) -> list[tuple[str, str, float]]:
-    """(mbid, name, similarity 0..1) for one artist, best first (ListenBrainz gives up to 100)."""
+    """(mbid, name, similarity 0..1) for one artist, best first (ListenBrainz gives up to 100).
+    The raw score counts shared sessions, so whoever everybody plays is "similar" to everyone (jazz, metal and
+    afrobeat all lead to Radiohead). Divided by listens^POPULARITY_PENALTY, what is particular to this artist wins."""
     rows = [(a["artist_mbid"], a.get("name", ""), float(a.get("score") or 0))
             for a in cached(LB_SIMILAR, 30, artist_mbids=mbid, algorithm=LB_SIMILAR_ALGO) or []
             if a.get("artist_mbid") and a["artist_mbid"] != mbid]
+    if pop := popularity([m for m, *_ in rows]):
+        usual = sorted(pop.values())[len(pop) // 2]  # for the few without a count
+        # the floor keeps a handful of listens from looking like a perfect match
+        rows = [(m, n, s / max(pop.get(m, usual), 100_000) ** POPULARITY_PENALTY) for m, n, s in rows]
+        rows.sort(key=lambda r: r[2], reverse=True)
     top = max((s for *_, s in rows), default=0) or 1
     return [(m, n, s / top) for m, n, s in rows[:limit]]
 
@@ -503,17 +540,35 @@ def artist_tags(mbid: str) -> set[str]:
     return {t["name"].lower() for t in a.get("tags", []) + a.get("genres", []) if t.get("name")}
 
 
+def all_time_artists() -> list[dict]:
+    """Up to 5000 artists you have played, with listen counts (cached for a day)."""
+    out: list[dict] = []
+    for page in range(5):
+        artists = lb_top_artists("all_time", 1000, page * 1000)
+        out += artists
+        if len(artists) < 1000:
+            break
+    return out
+
+
+def avoided(mbid: str) -> bool:
+    """Has one of your avoid tags, or could not be checked: a pick left out beats one you asked never to get."""
+    if not AVOID_TAGS:
+        return False
+    try:
+        return tag_hit(artist_tags(mbid), AVOID_TAGS)
+    except HttpError as e:
+        log(f"discovery: leaving out artist {mbid}, their tags could not be checked: {e}")
+        return True
+
+
 @functools.cache  # once per run: every mix in a tick asks, and it costs up to 5 LB pages + a Navidrome scan
 def known_artists() -> tuple[set[str], set[str]]:
     """MBIDs and lower-cased names of everyone you have played or own."""
     mbids, names = set(), set()
-    for page in range(5):
-        artists = lb_top_artists("all_time", 1000, page * 1000)
-        for a in artists:
-            names.add(name_key(a.get("artist_name", "")))
-            mbids.update(filter(None, [a.get("artist_mbid")] + (a.get("artist_mbids") or [])))
-        if len(artists) < 1000:
-            break
+    for a in all_time_artists():
+        names.add(name_key(a.get("artist_name", "")))
+        mbids.update(filter(None, [a.get("artist_mbid")] + (a.get("artist_mbids") or [])))
     nd = navidrome()
     if nd:
         try:
@@ -531,7 +586,8 @@ def known_artists() -> tuple[set[str], set[str]]:
 def taste() -> tuple[dict[str, float], dict[str, float], dict[str, str]]:
     """(liked, disliked, names): artist MBIDs with a strength 0..1, from your stars and 1-5 ratings in Navidrome.
     A star counts as 5; an artist's rated songs are averaged and 3 is neutral, so 5 -> liked 1.0,
-    4 -> liked 0.5, 2 -> disliked 0.5, 1 -> disliked 1.0."""
+    4 -> liked 0.5, 2 -> disliked 0.5, 1 -> disliked 1.0. A star is deliberate and counts in full, but one bad song
+    does not condemn an artist: dislikes are scaled by n / (n + 2) for n rated songs."""
     nd = navidrome()
     if not nd:
         return {}, {}, {}
@@ -550,7 +606,10 @@ def taste() -> tuple[dict[str, float], dict[str, float], dict[str, str]]:
     for aid, rs in ratings.items():
         avg = sum(rs) / len(rs)
         if aid in mbids and avg != 3:
-            (liked if avg > 3 else disliked)[mbids[aid]] = abs(avg - 3) / 2
+            if avg > 3:
+                liked[mbids[aid]] = (avg - 3) / 2
+            else:
+                disliked[mbids[aid]] = (3 - avg) / 2 * len(rs) / (len(rs) + 2)
     return liked, disliked, {a["musicBrainzId"]: a.get("name", "") for a in library}
 
 
@@ -596,13 +655,71 @@ def struck_out() -> set[str]:
     return {r[0] for r in db().execute("SELECT id FROM picks WHERE kind = 'artist' AND n >= 2")}
 
 
-def remember_picks(tracks: list[dict]) -> None:
+def remember_picks(tracks: list[dict], missing: list[dict] = ()) -> None:
+    """Every pick rests; an artist's strike (n) counts once per mix, however many tracks of an album they had,
+    and not at all when none of their tracks arrived: you cannot skip what you never got."""
     now = time.time()
-    rows = [(k, v, now) for t in tracks for k, v in (("artist", t["_artist_mbid"]), ("recording", t["mbTrackId"]))
-            if v]
-    db().executemany("INSERT INTO picks (kind, id, at) VALUES (?, ?, ?) "
-                     "ON CONFLICT (kind, id) DO UPDATE SET at = excluded.at, n = n + 1", rows)
+    lost = {id(t) for t in missing}
+    rows: dict[tuple[str, str], int] = {}
+    for t in tracks:
+        for key in (("artist", t["_artist_mbid"]), ("recording", t["mbTrackId"])):
+            if key[1]:
+                rows[key] = max(rows.get(key, 0), int(id(t) not in lost))
+    db().executemany("INSERT INTO picks (kind, id, at, n) VALUES (?, ?, ?, ?) "
+                     "ON CONFLICT (kind, id) DO UPDATE SET at = excluded.at, n = n + excluded.n",
+                     [(*key, now, n) for key, n in rows.items()])
     db().commit()
+
+
+TRIAL_DAYS = 14  # how long you get to come back to an artist before the pick is judged
+
+
+def remember_trials(mix: str, tracks: list[dict]) -> None:
+    """Who was picked, by which mix, from which of your artists (or songs): one row per seed."""
+    now = time.time()
+    n = collections.Counter(t["_artist_mbid"] for t in tracks)
+    roots = {(t["_artist_mbid"], r) for t in tracks if t["_artist_mbid"] for r in t.get("_roots", [])}
+    db().executemany("INSERT INTO trials VALUES (?, ?, ?, ?, ?)", [(a, mix, r, now, n[a]) for a, r in roots])
+    db().commit()
+
+
+def outcomes() -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """({mix: [landed, judged]}, {seed: [landed, judged]}) for picks older than TRIAL_DAYS. Landed: you played the
+    artist more often than the tracks we gave you (so you came back), or rate them above 3."""
+    rows = db().execute("SELECT artist, mix, root, at, tracks FROM trials").fetchall()
+    if not rows:
+        return {}, {}
+    try:
+        plays = {m: a.get("listen_count") or 0 for a in all_time_artists()
+                 for m in {a.get("artist_mbid"), *(a.get("artist_mbids") or [])} if m}
+    except HttpError as e:
+        log(f"discovery: cannot tell which picks landed ({e})")
+        return {}, {}
+    if not plays:  # no statistics is not the same as no plays
+        return {}, {}
+    liked = taste()[0]
+    given: collections.Counter = collections.Counter()
+    for artist, _, _, n in {(a, mix, at, n) for a, mix, _, at, n in rows}:
+        given[artist] += n
+    mixes, seeds = {}, {}
+    judged = [r for r in rows if r[3] < time.time() - TRIAL_DAYS * 86400]
+    for table, keys in ((mixes, {(mix, a, at) for a, mix, _, at, _ in judged}),
+                        (seeds, {(root, a, at) for a, _, root, at, _ in judged})):
+        for key, artist, _ in keys:
+            score = table.setdefault(key, [0, 0])
+            score[0] += plays.get(artist, 0) > given[artist] or artist in liked
+            score[1] += 1
+    return mixes, seeds
+
+
+def seed_pull() -> dict[str, float]:
+    """How much harder (up to 2x) or softer (down to half) a seed pulls, by how often its picks landed next to your
+    average. Four average picks are added to each, so one lucky or unlucky pick hardly moves it."""
+    _, seeds = outcomes()
+    if not seeds:
+        return {}
+    base = (sum(h for h, _ in seeds.values()) + 1) / (sum(n for _, n in seeds.values()) + 2)
+    return {m: min(2.0, max(0.5, (h + 4 * base) / (n + 4) / base)) for m, (h, n) in seeds.items()}
 
 
 def remember_why(playlist: str, tracks: list[dict]) -> None:
@@ -696,11 +813,12 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     heaviest = max(seeds.values())
     for m, strength in liked.items():  # a 5-star (or starred) artist pulls as hard as your most played one
         seeds[m] = max(seeds.get(m, 0.0), heaviest * strength)
-    for m in disliked:
-        seeds.pop(m, None)
-    if not seeds:
-        log("discovery: every artist you play is one you rated low")
-        return []
+    for m, strength in disliked.items():
+        if m in seeds:
+            seeds[m] *= 1 - strength
+    for m, pull in seed_pull().items():
+        if m in seeds:
+            seeds[m] *= pull
     seeds = {m: seeds[m] for m in weighted_sample(seeds, mix.seeds, rng)}
     log(f"discovery {mix.name}: walking {mix.hops[1]} hop(s) out from {len(seeds)} seed artists")
 
@@ -724,12 +842,13 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if AVOID_TAGS or PREFER_TAGS:  # tags cost one MusicBrainz call per artist, so only the likeliest 80
         checked = {}
         for m in sorted(pool, key=lambda m: pool[m]["score"], reverse=True)[:80]:
+            if avoided(m):
+                continue
             try:
-                tags = artist_tags(m)
+                liked_tag = bool(PREFER_TAGS) and tag_hit(artist_tags(m), PREFER_TAGS)
             except HttpError:
-                tags = set()
-            if not tag_hit(tags, AVOID_TAGS):
-                checked[m] = dict(pool[m], score=pool[m]["score"] * (3 if tag_hit(tags, PREFER_TAGS) else 1))
+                liked_tag = False
+            checked[m] = dict(pool[m], score=pool[m]["score"] * (3 if liked_tag else 1))
         pool = checked
     log(f"discovery {mix.name}: {len(pool)} new artists in reach")
 
@@ -742,7 +861,7 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     # own neighbourhood; when that leaves the mix short, a second pass fills it from whoever is left
     cap = max(2, math.ceil(2 * (mix.tracks + mix.albums) / len(seeds)))
     per_root: dict[str, int] = {}
-    order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
+    order = weighted_sample({m: c["score"] ** mix.sharp for m, c in pool.items()}, len(pool), rng)
     why = {m: " → ".join(label.get(x) or "?" for x in pool[m]["path"]) for m in order}
     tried: set[str] = set()
     for i, m in enumerate(order + order):
@@ -758,7 +877,8 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                 album = g["release_group"].get("name", "")
                 got = unique_titles([{"title": t.get("title", ""), "artist": artist, "mainArtist": artist,
                                       "release": album, "mbTrackId": t.get("recording", {}).get("id", ""),
-                                      "_artist_mbid": m, "_why": why[m]}
+                                      "_artist_mbid": m, "_why": why[m], "_roots": [lineage],
+                                      "_length": t.get("length")}
                                      for t in album_tracks(g["release_group"]["caa_release_mbid"])])
                 fresh = not any(t["mbTrackId"] in played or track_key(artist, t["title"]) in keys for t in got)
                 if 3 <= len(got) <= 25 and fresh:  # an album, not a single or a box set, and not one you had
@@ -780,7 +900,8 @@ def build_mix(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                     keys.add(k)
                     tracks.append({"title": title, "artist": artist, "mainArtist": artist,
                                    "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
-                                   "_artist_mbid": m, "_why": why[m]})
+                                   "_artist_mbid": m, "_why": why[m], "_roots": [lineage],
+                                   "_length": r.get("length")})
                     singles += 1
                     per_root[lineage] = per_root.get(lineage, 0) + 1
                     break
@@ -812,6 +933,7 @@ def build_fresh(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                                   "release": r.get("release_name", ""),
                                   "mbTrackId": t.get("recording", {}).get("id", ""),
                                   "_artist_mbid": "",  # an artist you know: no cooldown, no strikes
+                                  "_length": t.get("length"),
                                   "_why": f"new from {artist}, whom you play"}
                                  for t in album_tracks(r["release_mbid"])])
         except HttpError as e:
@@ -842,7 +964,7 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     liked, disliked, _ = taste()
     heaviest = max(seeds.values())
     seeds.update({m: max(seeds.get(m, 0.0), heaviest * w) for m, w in liked.items()})
-    seeds = {m: w for m, w in seeds.items() if m not in disliked}
+    seeds = {m: w * (1 - disliked.get(m, 0.0)) for m, w in seeds.items()}
     # ponytail: ListenBrainz only computes your top 1000 recordings; Navidrome covers what you own
     stats = cached(f"{LB_API}/stats/user/{urllib.parse.quote(LB_USER)}/recordings", 1,
                    range="all_time", count=1000)
@@ -878,6 +1000,7 @@ def build_deepcuts(mix: Mix, rng: random.Random | None = None) -> list[dict]:
                 given.add(name_key(artist))
                 tracks.append({"title": r.get("recording_name", ""), "artist": artist, "mainArtist": artist,
                                "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"],
+                               "_length": r.get("length"),
                                "_artist_mbid": "", "_why": f"a {artist} hit you have not heard"
                                + (f", and you rated them {stars(liked[m])}" if m in liked else "")})
         except HttpError as e:
@@ -943,11 +1066,12 @@ def build_bridges(mix: Mix, rng: random.Random | None = None) -> list[dict]:
             log(f"discovery bridges: skipping artist {x}: {e}")
             continue
         recs = [r for r in recs if r.get("artist_name") and r.get("recording_name")]
-        if recs:
+        if recs and not avoided(x):
             r = rng.choice(recs)
             pairs.add(frozenset((a, b)))
             tracks.append({"title": r["recording_name"], "artist": r["artist_name"], "mainArtist": r["artist_name"],
                            "release": r.get("release_name", ""), "mbTrackId": r["recording_mbid"], "_artist_mbid": x,
+                           "_roots": [a, b], "_length": r.get("length"),
                            "_why": f"{label.get(a) or '?'} ← {names[x]} → {label.get(b) or '?'}"})
     return tracks
 
@@ -967,12 +1091,12 @@ def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | N
     seeds: dict[str, float] = {}
     label: dict[str, str] = {}
 
-    def add(artist, title, release, mbid, why):
+    def add(artist, title, release, mbid, why, length=None):
         k = (name_key(artist), title_key(title))
         if artist and title and k not in keys:
             keys.add(k)
             tracks.append({"title": title, "artist": artist, "mainArtist": artist, "release": release,
-                           "mbTrackId": mbid, "_artist_mbid": "", "_why": why})
+                           "mbTrackId": mbid, "_artist_mbid": "", "_why": why, "_length": length})
             return True
         return False
 
@@ -1034,7 +1158,7 @@ def build_radio(songs: list[dict], n: int = RADIO_TRACKS, rng: random.Random | N
         why = f"more from {label[m]}" if m in seeds else " → ".join(label.get(x) or "?" for x in pool[m]["path"])
         for r in recs:  # one track per artist
             if add(r.get("artist_name", ""), r.get("recording_name", ""), r.get("release_name", ""),
-                   r.get("recording_mbid", ""), why):
+                   r.get("recording_mbid", ""), why, r.get("length")):
                 break
     return tracks
 
@@ -1110,7 +1234,8 @@ def build_echoes(mix: Mix, rng: random.Random | None = None) -> list[dict]:
     if not seeds:
         log("discovery echoes: ListenBrainz has no song statistics for you yet")
         return []
-    picked = weighted_sample({m: w for m, (w, _) in seeds.items()}, mix.seeds, rng)
+    pull = seed_pull()
+    picked = weighted_sample({m: w * pull.get(m, 1.0) for m, (w, _) in seeds.items()}, mix.seeds, rng)
 
     _, known_names = known_artists()
     played = recently_picked("recording")
@@ -1140,6 +1265,7 @@ def build_echoes(mix: Mix, rng: random.Random | None = None) -> list[dict]:
 
     tracks: list[dict] = []
     given: set[str] = set()
+    shunned = functools.cache(lambda m: any(avoided(a) for a in artists[m]))  # two passes, one lookup
     cap = max(2, math.ceil(2 * mix.tracks / len(picked)))  # no one song of yours owns the mix
     per_root: collections.Counter = collections.Counter()
     order = weighted_sample({m: c["score"] for m, c in pool.items()}, len(pool), rng)
@@ -1149,12 +1275,14 @@ def build_echoes(mix: Mix, rng: random.Random | None = None) -> list[dict]:
         c, artist = pool[m], artists[m][0]
         if artist in given or (i < len(order) and per_root[c["root"]] >= cap):
             continue  # one song per new artist, as in every mix
+        if shunned(m):
+            continue
         r = c["rec"]
         given.add(artist)
         per_root[c["root"]] += 1
         tracks.append({"title": r.get("recording_name", ""), "artist": r.get("artist_credit_name", ""),
                        "mainArtist": r.get("artist_credit_name", ""), "release": r.get("release_name", ""),
-                       "mbTrackId": m, "_artist_mbid": artist, "_why": f"plays like {seeds[c['root']][1]}"})
+                       "mbTrackId": m, "_artist_mbid": artist, "_roots": [c["root"]], "_why": f"plays like {seeds[c['root']][1]}"})
     return tracks
 
 
@@ -1250,9 +1378,13 @@ def sk(path: str, method: str = "GET", body=None, timeout: int = 15):
     return json.loads(raw) if raw.strip() else None
 
 
+OFF_LENGTH_S = 10  # a remaster or a longer fade-out; past three times this it is another version
+
+
 def candidates(track: dict, responses: list[dict]) -> list[dict]:
     """Every peer's best file of this track that passes Explo's filters: each format in EXTENSIONS order
-    from every peer before the next format, then a free slot, a short queue, speed."""
+    from every peer before the next format, then a free slot, a short queue, speed. A file of another length
+    waits behind all of those, or is out when it is far off: an edit, an extended mix, another song."""
     alnum = lambda s: re.sub(r"\W+", "", (s or "").lower())  # noqa: E731
     title, artist, album = title_key(track["title"]), alnum(track["artist"]), alnum(track.get("release"))
     best: dict[str, dict] = {}
@@ -1266,8 +1398,12 @@ def candidates(track: dict, responses: list[dict]) -> list[dict]:
                 continue
             if any(re.search(rf"\b{re.escape(w)}\b", name) and w not in track["title"].lower() for w in FILTER_WORDS):
                 continue
+            # either side may not know its length: then it says nothing
+            off = abs(f["length"] - track["_length"] / 1000) if f.get("length") and track.get("_length") else 0
+            if off > 3 * OFF_LENGTH_S:
+                continue
             c = {"user": r["username"], "filename": f["filename"], "size": f.get("size", 0),
-                 "rank": (EXTENSIONS.index(ext), -(f.get("bitRate") or 0) if ext not in LOSSLESS else 0,
+                 "rank": (off > OFF_LENGTH_S, EXTENSIONS.index(ext), -(f.get("bitRate") or 0) if ext not in LOSSLESS else 0,
                           not r.get("hasFreeUploadSlot"), r.get("queueLength", 0), -r.get("uploadSpeed", 0))}
             if c["user"] not in best or c["rank"] < best[c["user"]]["rank"]:
                 best[c["user"]] = c  # one file per peer: a peer that refuses one refuses them all
@@ -1321,7 +1457,8 @@ def fill(name: str) -> int:
     if not m:
         mbid = load_state()["listenbrainz"]["imported_mbid"]
         pl = http_json(f"https://api.listenbrainz.org/1/playlist/{mbid}", timeout=30)["playlist"]
-        tracks = [{"title": t.get("title", ""), "artist": t.get("creator", ""), "release": t.get("album", "")}
+        tracks = [{"title": t.get("title", ""), "artist": t.get("creator", ""), "release": t.get("album", ""),
+                   "_length": t.get("duration")}
                   for t in pl.get("track", [])]
         rescue(name, tracks, name, "--playlist=weekly-exploration", "--replace-playlist=false")
         return 0
@@ -1414,16 +1551,8 @@ def slskd_path(c: dict) -> str:  # slskd saves into <its folder>/<the peer's fol
 
 def fetch_missing(missing: list[dict], dest: str) -> int:
     lines: dict[str, list[dict]] = {}
-    for t in missing:
-        line: list[dict] = []
-        for q in queries(t):  # the next query only when this one found no one
-            line = candidates(t, search(q))
-            if line:
-                break
-        if line:
-            lines[f"{t['artist']} - {t['title']}"] = line
-    log(f"rescue: {len(missing)} tracks missing, {len(lines)} found on Soulseek")
-
+    done: list[dict] = []
+    queue: dict[tuple[str, str], dict] = {}
     active: dict[str, list] = {}  # track -> [file, when it last moved, bytes so far]
 
     def start(key: str) -> None:
@@ -1438,11 +1567,10 @@ def fetch_missing(missing: list[dict], dest: str) -> int:
             return
         log(f"rescue: no peer or format left for {key}")
 
-    for key in lines:
-        start(key)
-    done, deadline = [], time.time() + RESCUE_MIN * 60
-    while active and time.time() < deadline:
-        time.sleep(20)
+    def poll() -> None:
+        nonlocal queue
+        if not active:
+            return
         now = time.time()
         queue = {(u["username"], f["filename"]): f for u in sk("transfers/downloads") or []
                  for dr in u.get("directories", []) for f in dr.get("files", [])}
@@ -1470,22 +1598,37 @@ def fetch_missing(missing: list[dict], dest: str) -> int:
                 log(f"rescue: {c['user']} did not send {key}, trying the next peer")
                 del active[key]
                 start(key)
+
+    for t in missing:  # each download starts as soon as it is found: the searches alone can take half an hour
+        for q in queries(t):  # the next query only when this one found no one
+            if line := candidates(t, search(q)):
+                key = f"{t['artist']} - {t['title']}"
+                lines[key] = line
+                start(key)
+                break
+        poll()
+    log(f"rescue: {len(missing)} tracks missing, {len(lines)} found on Soulseek")
+    deadline = time.time() + RESCUE_MIN * 60
+    while active and time.time() < deadline:
+        time.sleep(20)
+        poll()
     for c, *_ in active.values():  # out of time
         f = queue.get((c["user"], c["filename"]))
         if f:
             cancel(c["user"], f["id"])
 
     os.makedirs(dest, exist_ok=True)
+    moved = 0
     for c in done:
         src = slskd_path(c)
         try:
             shutil.move(src, os.path.join(dest, os.path.basename(src)))
+            moved += 1
             if not os.listdir(os.path.dirname(src)):
                 os.rmdir(os.path.dirname(src))
         except OSError as e:
             log(f"rescue: could not move {src}: {e}")
-            done.remove(c)
-    return len(done)
+    return moved
 
 
 def cancel(user: str, fid: str) -> None:
@@ -1802,9 +1945,16 @@ def step_mix(state: dict, mix: Mix) -> str:
         log(f"Explo exited with code {rc} on {name}")
         return "failed"
     rescue(name, tracks, pid.title(), f"--playlist={pid}")
-    remember_picks(tracks)
-    remember_why(name, tracks)
     nd = navidrome()
+    missing: list[dict] = []
+    if nd:
+        try:
+            missing = missing_tracks(name, tracks)
+        except HttpError as e:
+            log(f"discovery {mix.name}: could not check which tracks arrived ({e}); counting them all")
+    remember_picks(tracks, missing)
+    remember_trials(mix.name, [t for t in tracks if t not in missing])
+    remember_why(name, tracks)
     if nd:
         try:
             for p in nd.playlists():
@@ -1828,6 +1978,7 @@ def tick() -> int:
     state = load_state()
     state["last_tick"] = {"at": dt.datetime.now().isoformat(timespec="seconds"),
                           "listenbrainz": lb_status, "mixes": mixes}
+    state["outcomes"] = outcomes()[0]
     save_state(state)
     log("done: " + " ".join(f"{k}={v}" for k, v in {"listenbrainz": lb_status, **mixes}.items()))
     return 75 if "failed" in (lb_status, *mixes.values()) else 0

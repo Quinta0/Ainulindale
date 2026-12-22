@@ -78,6 +78,7 @@ def playlists() -> dict:
             "created": p.get("created", ""), "cover": p.get("coverArt", "")} for p in (nd.playlists() if nd else [])]
     return {"navidrome": d.NAVIDROME_URL, "lb": bool(d.LB_USER),
             "mixes": {m.name: m.tracks for m in d.configured_mixes()},
+            "outcomes": d.load_state().get("outcomes", {}),
             "playlists": [{**p, "fill": d.fillable(p["name"])} for p in pls if any(rx.match(p["name"]) for rx in fams)],
             "radios": sorted((p for p in pls if p["name"].startswith("Radio: ")), key=lambda p: p["created"], reverse=True)}
 

@@ -50,7 +50,12 @@ class FakeNavidrome:
                 "nZ": [{"artist": "The nZ", "title": "z", "album": "Z LP"}]}.get(artist, [])
 
 
+POPULAR: list = []
+
+
 def fake_cached(url, ttl, **p):
+    if url.endswith("/popularity/artist"):
+        return POPULAR
     if url.endswith("/fresh_releases"):
         return {"payload": {"releases": RELEASES}}
     if url.endswith("/recordings") and p["range"] == "week":
@@ -84,7 +89,7 @@ def fake_cached(url, ttl, **p):
     raise AssertionError(url)
 
 
-d.cached = fake_cached
+real_cached, d.cached = d.cached, fake_cached
 d.navidrome = lambda: None
 d.log = lambda *_: None
 
@@ -95,7 +100,7 @@ def artists(tracks):
 
 def sized(name, n):  # the toy graph only has 3 artists per hop; a small mix does not need to widen
     p = d.PRESETS[name]
-    return d.Mix(p.name, p.period, n, p.seed_range, p.seeds, p.hops, p.rank, p.albums)
+    return d.Mix(p.name, p.period, n, p.seed_range, p.seeds, p.hops, p.rank, p.albums, p.sharp)
 
 
 class Taste:  # starred X (never played on ListenBrainz), rated Y 4 and 4, Z 1, V a neutral 3
@@ -110,7 +115,7 @@ class Taste:  # starred X (never played on ListenBrainz), rated Y 4 and 4, Z 1, 
 
 GRAPH.update(X=["Q"], Z=["C"])
 d.navidrome = Taste
-assert d.taste()[:2] == ({"X": 1.0, "Y": 0.5}, {"Z": 1.0}), d.taste()
+assert d.taste()[:2] == ({"X": 1.0, "Y": 0.5}, {"Z": 1 / 3}), d.taste()  # one bad song is a third of a verdict
 starred = d.build_mix(sized("daily", 4), random.Random(1))
 assert "Q" in artists(starred)  # stars steer the walk...
 assert {t["_why"] for t in starred if t["_artist_mbid"] == "Q"} == {"nX ★5 → nQ"}  # ...and say so
@@ -366,6 +371,87 @@ STATES["both"], keep = "Completed, Succeeded", STATES["both"]
 assert d.fetch_missing([track], out2) == 1 and os.listdir(out2) == ["Covet - Howl.mp3"]
 assert not os.path.exists(os.path.join(sl, "both", "Covet - Howl.flac"))
 STATES["both"], d.corrupt = keep, real_corrupt
+
+# one file that cannot be moved does not leave the next one behind
+three = [{"title": f"Song{i}", "artist": "Covet", "release": ""} for i in range(3)]
+sl2, out3 = tempfile.mkdtemp(), tempfile.mkdtemp()
+for i in (1, 2):  # Song0 is gone from disk
+    os.makedirs(os.path.join(sl2, f"u{i}")); open(os.path.join(sl2, f"u{i}", f"Covet - Song{i}.flac"), "w").close()
+real = d.sk, d.search, d.candidates, d.SLSKD_DIR, d.corrupt, d.fake_lossless
+d.search, d.SLSKD_DIR, d.corrupt, d.fake_lossless = lambda q: [], sl2, lambda p: "", lambda p: False
+d.candidates = lambda t, r: [{"user": f"u{t['title'][-1]}", "filename": f"u{t['title'][-1]}\\Covet - {t['title']}.flac", "size": 1}]
+d.sk = lambda path, *a, **k: [{"username": f"u{i}", "directories": [{"files": [
+    {"id": "1", "filename": f"u{i}\\Covet - Song{i}.flac", "state": "Completed, Succeeded"}]}]} for i in range(3)]
+assert d.fetch_missing(three, out3) == 2 and len(os.listdir(out3)) == 2, os.listdir(out3)
+d.sk, d.search, d.candidates, d.SLSKD_DIR, d.corrupt, d.fake_lossless = real
+
+# strikes: once per mix, however many tracks; none when nothing by the artist arrived, which still rests them
+album = [{"_artist_mbid": "Alb", "mbTrackId": f"alb{i}"} for i in range(5)]
+gone = [{"_artist_mbid": "Gone", "mbTrackId": "gone"}]
+d.remember_picks(album + gone, album[1:] + gone)
+d.remember_picks(gone, gone)
+assert not {"Alb", "Gone"} & d.struck_out() and {"Alb", "Gone"} <= d.recently_picked("artist", 1)
+d.remember_picks(album)
+assert "Alb" in d.struck_out()
+
+# popularity: C has the higher raw score but everyone plays it; D is what is particular to A. No data, no change
+assert [m for m, *_ in d.similar_artists("A")][:2] == ["C", "D"]
+POPULAR[:] = [{"artist_mbid": "C", "total_listen_count": 90_000_000}, {"artist_mbid": "D", "total_listen_count": 200_000},
+              {"artist_mbid": "K", "total_listen_count": None}]
+assert d.similar_artists("A")[0][::2] == ("D", 1.0), d.similar_artists("A")
+POPULAR.clear()
+
+# outcomes: two weeks on, Hit was played more than the 1 track given, Miss was not, New is too recent to judge
+real = d.all_time_artists
+d.all_time_artists = lambda: [{"artist_mbid": "Hit", "listen_count": 5}, {"artist_mbid": "Miss", "listen_count": 1}]
+pick = lambda a, *roots: {"_artist_mbid": a, "_roots": list(roots)}  # noqa: E731
+d.remember_trials("weekly", [pick("Hit", "good"), pick("Miss", "bad")])
+d.remember_trials("bridges", [pick("Hit", "good", "good2")])
+d.db().execute("UPDATE trials SET at = at - 20 * 86400")
+d.remember_trials("weekly", [pick("New", "bad")])
+mixes, by_seed = d.outcomes()
+assert mixes == {"weekly": [1, 2], "bridges": [1, 1]}, mixes
+assert by_seed == {"good": [2, 2], "good2": [1, 1], "bad": [0, 1]}, by_seed
+pull = d.seed_pull()
+assert 0.5 <= pull["bad"] < 1 < pull["good"] <= 2, pull
+d.all_time_artists = lambda: []  # no statistics: nobody is judged
+assert d.outcomes() == ({}, {}) and d.seed_pull() == {}
+d.all_time_artists = real
+d.db().execute("DELETE FROM trials")
+
+# length: the right one first even as mp3, a little off last, another version never, unknown is fine
+sized_file = lambda u, ext, s: {"username": u, "files": [{"filename": f"{u}\\Covet - Howl.{ext}", "length": s, "bitRate": 320}]}  # noqa: E731
+got = d.candidates({**track, "_length": 200_000}, [sized_file("near", "flac", 220), sized_file("exact", "mp3", 201),
+                                                   sized_file("extended", "flac", 400), sized_file("unknown", "flac", None)])
+assert [c["user"] for c in got] == ["unknown", "exact", "near"], got
+
+# cached: an empty answer is asked again after a day, a real one is kept; a POST is cached by its body
+calls = []
+real_http, d.http_json = d.http_json, lambda url, **k: calls.append(k["method"]) or (None if "empty" in url else [k["body"]])
+real_pace, d.pace = d.pace, lambda url: None
+for url in ("http://x/empty", "http://x/full"):
+    real_cached(url, 30); d.db().execute("UPDATE cache SET at = at - 2 * 86400"); real_cached(url, 30)
+assert len(calls) == 3, calls
+assert real_cached("http://x/p", 30, body=[1]) == [[1]] and real_cached("http://x/p", 30, body=[2]) == [[2]]
+assert real_cached("http://x/p", 30, body=[1]) == [[1]] and calls[3:] == ["POST", "POST"]
+d.http_json, d.pace = real_http, real_pace
+
+# avoid tags: bridges and echoes obey them too, and an artist whose tags cannot be read is left out
+real = d.AVOID_TAGS, d.artist_tags, d.lb_top_artists, d.known_artists
+
+
+def tags_of(m):
+    if m == "E2":
+        raise d.HttpError("HTTP 503")
+    return {"black metal"} if m in ("E1", "Br", "C") else set()
+
+
+d.AVOID_TAGS, d.artist_tags = {"metal"}, tags_of
+assert d.build(sized("echoes", 5), random.Random(1)) == []
+d.lb_top_artists = lambda *_: [{"artist_mbid": m, "artist_name": f"n{m}", "listen_count": 9} for m in "JP"]
+d.known_artists = lambda: ({"M"}, set())
+assert "Br" not in artists(d.build(d.PRESETS["bridges"], random.Random(1)))
+d.AVOID_TAGS, d.artist_tags, d.lb_top_artists, d.known_artists = real
 
 # queries: Soulseek's word split, version stripped, artist wildcarded, album last
 assert d.queries({"artist": "Sgt. Pepper's", "title": "Song - 2009 Remaster (Live)", "release": "Rev"}) == [

@@ -364,12 +364,12 @@ $('prune').addEventListener('click', async () => {
 const alertLine = (msg) => { $('search-status').textContent = msg; $('search-status').className = 'status-line warn'; };
 
 /* search */
-let searchToken = 0, seen = new Set();
+let searchToken = 0, found = [], rows = new Map(); // rows: user + file -> its <li>, kept between polls
 $('search-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const q = $('q').value.trim(), token = ++searchToken, line = $('search-status');
   line.className = 'status-line'; line.textContent = 'Searching…';
-  $('results').replaceChildren(); seen = new Set();
+  $('results').replaceChildren(); rows = new Map();
   $('search-btn').setAttribute('aria-busy', 'true');
   try {
     for (const wild of [false, true]) {  // nothing at all: again with each word's first letter wildcarded
@@ -378,6 +378,7 @@ $('search-form').addEventListener('submit', async (ev) => {
       for (let i = 0; i < 40 && token === searchToken; i++) {
         await new Promise((r) => setTimeout(r, 1500));
         res = await api(`/api/search?id=${id}`);
+        if (token !== searchToken) break; // a newer search owns the list now
         render(res.files, id);
         line.textContent = `${res.files.length} audio files${res.done ? '' : ', still searching…'}`;
         if (res.done) break;
@@ -391,14 +392,18 @@ $('search-form').addEventListener('submit', async (ev) => {
 
 function render(files, search) {
   let fresh = 0;
-  $('results').replaceChildren(...files.map((f) => {
+  const box = $('results'), focused = document.activeElement;
+  found = files;
+  const list = files.map((f) => {
+    const key = `${f.user}\0${f.filename}`;
+    if (rows.has(key)) { const li = rows.get(key); li.classList.remove('enter'); return li; } // a queued button stays queued
     const one = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Download' });
     const all = el('button', { className: 'btn btn--secondary btn--small', type: 'button', textContent: 'Folder' });
     one.addEventListener('click', () => queue(one, f.user, [f], search));
-    all.addEventListener('click', () => queue(all, f.user, files.filter((g) => g.user === f.user && g.dir === f.dir), search));
-    const lossless = /^(flac|wav|aiff|ape)$/.test(f.ext), key = `${f.user}\0${f.filename}`;
-    const li = el('li', seen.has(key) ? {} : { className: 'enter' });
-    if (!seen.has(key)) { li.style.setProperty('--i', fresh++); seen.add(key); }
+    all.addEventListener('click', () => queue(all, f.user, found.filter((g) => g.user === f.user && g.dir === f.dir), search));
+    const lossless = /^(flac|wav|aiff|ape)$/.test(f.ext);
+    const li = el('li', { className: 'enter' });
+    li.style.setProperty('--i', fresh++); rows.set(key, li);
     li.append(
       el('span', { className: 'name', textContent: f.name }),
       el('span', { className: 'acts' }, one, all),
@@ -408,7 +413,10 @@ function render(files, search) {
         el('span', { textContent: f.folder }),
         el('span', { className: f.free ? 'live' : '', textContent: `${f.user}${f.free ? ', free slot' : `, queue ${f.queue}`}` })));
     return li;
-  }));
+  });
+  list.forEach((li, i) => { if (box.children[i] !== li) box.insertBefore(li, box.children[i] || null); });
+  while (box.children.length > list.length) box.lastChild.remove();
+  if (box.contains(focused)) focused.focus({ preventScroll: true }); // moving a row drops its focus
 }
 
 async function queue(btn, user, files, search) {
@@ -443,14 +451,15 @@ const mmss = (sec) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0
 async function shelf() {
   const view = $('shelf');
   try {
-    const { navidrome, playlists, mixes, lb } = await api('/api/playlists');
+    const { navidrome, playlists, mixes, lb, outcomes } = await api('/api/playlists');
     const groups = SOURCES.map(([key, label, rx]) => ({ key, label, mix: !['lb', 'lastfm'].includes(key), items: playlists.flatMap((p) => {
       const m = p.name.match(rx); return m ? [{ ...p, key, when: when(key, m[1], m[2]), order: +m[1] * 1000 + +m[2] }] : [];
     }).sort((a, b) => b.order - a.order) })).filter((g) => g.items.length || g.mix || (g.key === 'lb' && lb));
     view.replaceChildren(...groups.map((g, gi) => {
       const on = g.key === 'lb' ? lb : g.key in mixes;
       const n = g.items.length;
-      const info = [n ? `${n} playlist${n > 1 ? 's' : ''}` : '', g.mix ? (on ? `on, ${mixes[g.key]} tracks` : 'off') : ''].filter(Boolean).join(' · ');
+      const info = [n ? `${n} playlist${n > 1 ? 's' : ''}` : '', g.mix ? (on ? `on, ${mixes[g.key]} tracks` : 'off') : '',
+        outcomes[g.key] ? `you came back to ${outcomes[g.key][0]} of ${outcomes[g.key][1]} artists` : ''].filter(Boolean).join(' · ');
       const out = el('pre', { className: 'well mono', hidden: true });
       const head = el('div', { className: 'group__head' }, el('h2', {}, g.label, el('small', { textContent: info })));
       if (g.mix) head.append(previewBtn(g.key, out));

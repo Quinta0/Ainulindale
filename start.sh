@@ -177,8 +177,9 @@ cat > /run/ainulindale.job <<JOB
 [ "\$(stat -c %s $LOG 2>/dev/null || echo 0)" -gt 5000000 ] && mv $LOG $LOG.1
 sh /run/ainulindale-py run 2>&1 | tee -a $LOG >> /proc/1/fd/1
 JOB
-touch /config/explo/ainulindale.lock
-[ -n "$RUN" ] && chown "$PUID:$PGID" /config/explo/ainulindale.lock
+# made here, as PUID's: the web UI runs as root, and a database it creates first is read-only to the tick
+touch /config/explo/ainulindale.lock /config/explo/ainulindale.db
+[ -n "$RUN" ] && chown "$PUID:$PGID" /config/explo/ainulindale.lock /config/explo/ainulindale.db
 
 {
   echo "${DISCOVERY_SCHEDULE:-15 0 * * *} sh /run/ainulindale.job"
